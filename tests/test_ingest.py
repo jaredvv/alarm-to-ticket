@@ -2,7 +2,7 @@ import base64
 import json
 
 from alarm_to_ticket import ingest
-from alarm_to_ticket.store import AlertStore
+from alarm_to_ticket.store import DynamoStore
 from conftest import WEBHOOK_TOKEN, alertmanager_payload, am_alert
 
 
@@ -48,5 +48,5 @@ def test_watchdog_is_recorded_not_forwarded(cloud, table):
     body = json.loads(ingest.handler(request(payload))["body"])
     assert body == {"forwarded": 1, "heartbeats": 1}
     assert [e["alertname"] for e in cloud] == ["BgpSessionDown"]
-    (hb,) = AlertStore(table).heartbeats()
+    (hb,) = DynamoStore(table).heartbeats()
     assert hb["pk"] == "heartbeat#lab" and hb["missing"] is False

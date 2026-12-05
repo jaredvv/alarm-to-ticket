@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 
 from . import aws
 from .alerts import Alert, fingerprint
-from .store import AlertStore
+from .store import DynamoStore
 
 log = logging.getLogger()
 log.setLevel(logging.INFO)
@@ -43,7 +43,7 @@ def heartbeat_alert(name: str, status: str, last_seen: str) -> Alert:
     )
 
 
-def check(store: AlertStore, now: datetime, limit: timedelta) -> list[Alert]:
+def check(store: DynamoStore, now: datetime, limit: timedelta) -> list[Alert]:
     """Return the firing/resolved alerts to publish, updating each heartbeat's flag."""
     changes = []
     for hb in store.heartbeats():
@@ -59,7 +59,7 @@ def check(store: AlertStore, now: datetime, limit: timedelta) -> list[Alert]:
 
 
 def handler(event=None, context=None) -> int:
-    changes = check(AlertStore(aws.table()), datetime.now(UTC), max_silence())
+    changes = check(DynamoStore(aws.table()), datetime.now(UTC), max_silence())
     aws.publish(changes)
     for c in changes:
         log.info("heartbeat %s %s", c.labels["env"], c.status)

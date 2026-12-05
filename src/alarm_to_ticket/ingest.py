@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 
 from . import aws
 from .alerts import HEARTBEAT_ALERTNAME, InvalidPayload, from_alertmanager
-from .store import AlertStore
+from .store import DynamoStore
 
 log = logging.getLogger()
 log.setLevel(logging.INFO)
@@ -24,7 +24,7 @@ def _response(status: int, body: dict) -> dict:
     return {"statusCode": status, "headers": {"content-type": "application/json"}, "body": json.dumps(body)}
 
 
-def _authorized(headers: dict) -> bool:
+def authorized(headers: dict) -> bool:
     supplied = (headers.get("authorization") or "").removeprefix("Bearer ").strip()
     expected = aws.secrets()["webhook_token"]
     return bool(supplied) and hmac.compare_digest(supplied, expected)
@@ -32,7 +32,7 @@ def _authorized(headers: dict) -> bool:
 
 def handler(event: dict, context=None) -> dict:
     headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
-    if not _authorized(headers):
+    if not authorized(headers):
         return _response(401, {"error": "unauthorized"})
 
     raw = event.get("body") or ""
@@ -44,7 +44,7 @@ def handler(event: dict, context=None) -> dict:
         return _response(400, {"error": str(err)})
 
     now = datetime.now(UTC)
-    store = AlertStore(aws.table())
+    store = DynamoStore(aws.table())
     heartbeats = [a for a in alerts if a.alertname == HEARTBEAT_ALERTNAME]
     for hb in heartbeats:
         store.record_heartbeat(hb.labels.get("env", "default"), now)

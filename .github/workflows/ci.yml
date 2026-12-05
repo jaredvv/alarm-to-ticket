@@ -19,5 +19,18 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - run: ruff check . && ruff format --check .
       - run: pytest -q
-      - name: Synthesize CloudFormation
-        run: npx -y aws-cdk@2 synth -q
+      - name: Replay the recorded storm
+        run: PYTHONPATH=src python -m alarm_to_ticket.replay examples/storm.jsonl --topology examples/topology.yml
+      - name: Synthesize CloudFormation (bundles the Lambda package for arm64)
+        run: npx -y aws-cdk@2 synth -q -c topology=examples/topology.yml
+
+  mutation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements-dev.txt
+      - run: python scripts/mutation_check.py

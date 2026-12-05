@@ -1,81 +1,66 @@
-from datetime import UTC, datetime
+"""Lambda entry points wired to DynamoDB (moto), with GitHub faked."""
+
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from alarm_to_ticket.alerts import from_alertmanager
-from alarm_to_ticket.routing import Router
-from alarm_to_ticket.store import AlertStore
-from alarm_to_ticket.ticketer import RetryLater, process
-from conftest import FakeTickets, am_alert
-
-NOW = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
-
-
-def alert(**kw):
-    (a,) = from_alertmanager({"alerts": [am_alert(**kw)]})
-    return a
+from alarm_to_ticket import runtime, ticketer
+from alarm_to_ticket.alerts import Alert
+from alarm_to_ticket.store import DynamoStore
 
 
 @pytest.fixture
-def store(table):
-    return AlertStore(table)
+def wired(cloud, tickets, monkeypatch):
+    monkeypatch.setenv("OPEN_HOLD_SECONDS", "0")
+    monkeypatch.setenv("TOPOLOGY_FILE", "does-not-exist.yml")
+    for fn in (runtime.store, runtime.topology, runtime.engine):
+        fn.cache_clear()
+    monkeypatch.setattr("alarm_to_ticket.runtime.GitHubIssues", lambda repo, token: tickets)
+    yield tickets
+    for fn in (runtime.store, runtime.topology, runtime.engine):
+        fn.cache_clear()
 
 
-@pytest.fixture
-def router():
-    return Router.from_file()
+def event(status: str) -> dict:
+    labels = {"alertname": "BgpSessionDown", "severity": "critical", "team": "network"}
+    return {"detail": Alert("fp1", status, "BgpSessionDown", labels, {"summary": "BGP down on leaf1"}).to_detail()}
 
 
-def test_firing_opens_a_routed_ticket(store, tickets, router):
-    assert process(alert(), store, tickets, router, NOW) == "opened #1"
-    issue = tickets.issues[1]
-    assert issue["title"] == "[CRITICAL] BgpSessionDown on leaf1"
-    assert issue["labels"] == ["alert", "team:network", "sev1"]
-    assert "<!-- fingerprint: fp1 -->" in issue["body"]
-    assert store.get("fp1")["state"] == "open"
+def test_settings_come_from_env(monkeypatch):
+    monkeypatch.setenv("OPEN_HOLD_SECONDS", "30")
+    monkeypatch.setenv("CLOSE_HOLD_SECONDS", "90")
+    monkeypatch.setenv("FLAP_THRESHOLD", "5")
+    s = runtime.settings()
+    assert (s.open_hold, s.close_hold, s.flap_threshold) == (timedelta(seconds=30), timedelta(seconds=90), 5)
 
 
-def test_repeat_notifications_are_deduplicated(store, tickets, router):
-    process(alert(), store, tickets, router, NOW)
-    assert process(alert(), store, tickets, router, NOW) == "deduplicated"
-    assert process(alert(), store, tickets, router, NOW) == "deduplicated"
-    assert len(tickets.issues) == 1
-    assert store.get("fp1")["occurrences"] == 3
+def test_fire_then_resolve_then_sweep_closes(wired):
+    assert ticketer.handler(event("firing")).startswith("opened #1")
+    assert wired.issues[1]["title"] == "[SEV1] BGP down on leaf1"
+    assert "team:network" in wired.issues[1]["labels"]
+
+    assert ticketer.handler(event("resolved")).startswith("resolving #1")
+    assert ticketer.sweep_handler() == []  # close hold not over yet
+
+    store = DynamoStore(runtime.store().table)
+    rec = store.get("fp1")
+    rec.resolved_at = (datetime.now(UTC) - timedelta(minutes=10)).isoformat(timespec="seconds")
+    store.save(rec)
+    assert ticketer.sweep_handler() == ["closed #1 fp1"]
+    assert wired.issues[1]["state"] == "closed"
 
 
-def test_resolved_comments_closes_and_forgets(store, tickets, router):
-    process(alert(), store, tickets, router, NOW)
-    assert process(alert(status="resolved"), store, tickets, router, NOW) == "closed #1"
-    assert tickets.issues[1]["state"] == "closed"
-    assert "2026-12-05T10:05:00Z" in tickets.issues[1]["comments"][0]
-    assert store.get("fp1") is None
+def test_github_failure_propagates_for_eventbridge_retry(cloud, monkeypatch):
+    from conftest import FakeTickets
 
-
-def test_refiring_after_resolve_opens_a_new_ticket(store, tickets, router):
-    process(alert(), store, tickets, router, NOW)
-    process(alert(status="resolved"), store, tickets, router, NOW)
-    assert process(alert(), store, tickets, router, NOW) == "opened #2"
-
-
-def test_resolved_without_ticket_is_ignored(store, tickets, router):
-    assert process(alert(status="resolved"), store, tickets, router, NOW).startswith("ignored")
-    assert tickets.issues == {}
-
-
-def test_resolve_racing_the_open_is_retried(store, tickets, router):
-    store.claim("fp1", "BgpSessionDown", NOW)  # firing event mid-flight
-    with pytest.raises(RetryLater):
-        process(alert(status="resolved"), store, tickets, router, NOW)
-
-
-def test_ticket_system_failure_releases_the_claim_for_retry(store, router):
+    monkeypatch.setenv("OPEN_HOLD_SECONDS", "0")
+    monkeypatch.setenv("TOPOLOGY_FILE", "does-not-exist.yml")
+    for fn in (runtime.store, runtime.topology, runtime.engine):
+        fn.cache_clear()
+    monkeypatch.setattr("alarm_to_ticket.runtime.GitHubIssues", lambda repo, token: FakeTickets(fail_open=True))
     with pytest.raises(ConnectionError):
-        process(alert(), store, FakeTickets(fail_open=True), router, NOW)
-    assert store.get("fp1") is None
-    good = FakeTickets()
-    assert process(alert(), store, good, router, NOW) == "opened #1"
-
-
-def test_unknown_team_falls_back_to_triage(store, tickets, router):
-    process(alert(team="facilities", severity="minor"), store, tickets, router, NOW)
-    assert tickets.issues[1]["labels"] == ["alert", "needs-triage", "sev3"]
+        ticketer.handler(event("firing"))
+    # The record stays pending, so the retry (or the next sweep) opens the ticket.
+    assert DynamoStore(runtime.store().table).get("fp1").state == "pending"
+    for fn in (runtime.store, runtime.topology, runtime.engine):
+        fn.cache_clear()

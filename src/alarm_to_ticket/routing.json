@@ -4,5 +4,12 @@
     { "match": { "team": "observability" }, "labels": ["alert", "team:observability"], "assignees": [] }
   ],
   "default": { "labels": ["alert", "needs-triage"], "assignees": [] },
-  "severity_labels": { "critical": "sev1", "major": "sev2", "minor": "sev3" }
+  "severity": {
+    "labels": { "critical": 1, "major": 2, "minor": 3, "none": 4 },
+    "default": 3,
+    "impact": [
+      { "min_weight": 100, "sev": 1 },
+      { "min_weight": 25, "sev": 2 }
+    ]
+  }
 }

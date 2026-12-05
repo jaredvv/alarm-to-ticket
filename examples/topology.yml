@@ -1,0 +1,69 @@
+# A fictional two-site hybrid network: a hub site with a campus fabric and
+# three paths to the cloud, and a small branch that reaches everything,
+# including its wireless controllers, over a VPN to the cloud hub.
+#
+# `requires` entries are ANDed; members of an `any:` group are ORed.
+# `weight` is how much it hurts when that node is down.
+
+nodes:
+  # ---------------------------------------------------------------- cloud
+  cloud-tgw:        {kind: cloud}
+  cloud-services:   {kind: service, weight: 50, requires: [cloud-tgw]}
+
+  # ------------------------------------------------------------ hub power
+  hub-power-a:      {kind: power, site: hub}
+  hub-power-b:      {kind: power, site: hub}
+
+  # ---------------------------------------------------- hub border + WAN
+  hub-border-1:     {kind: router, site: hub, requires: [hub-power-a]}
+  hub-border-2:     {kind: router, site: hub, requires: [hub-power-b]}
+  hub-fw-a:         {kind: firewall, site: hub, requires: [hub-power-a, {any: [hub-border-1, hub-border-2]}]}
+  hub-fw-b:         {kind: firewall, site: hub, requires: [hub-power-b, {any: [hub-border-1, hub-border-2]}]}
+  hub-fw:           {kind: ha-pair, site: hub, requires: [{any: [hub-fw-a, hub-fw-b]}]}
+
+  hub-dx-1:         {kind: circuit, site: hub, requires: [hub-border-1, cloud-tgw]}
+  hub-dx-2:         {kind: circuit, site: hub, requires: [hub-border-2, cloud-tgw]}
+  hub-isp-a:        {kind: circuit, site: hub, requires: [hub-fw]}
+  hub-vpn:          {kind: circuit, site: hub, requires: [hub-isp-a, cloud-tgw]}
+  hub-cloud-path:   {kind: path, site: hub, requires: [{any: [hub-dx-1, hub-dx-2, hub-vpn]}]}
+
+  # ----------------------------------------------------------- hub fabric
+  hub-spine-1:      {kind: switch, site: hub, requires: [hub-power-a, {any: [hub-border-1, hub-border-2]}]}
+  hub-spine-2:      {kind: switch, site: hub, requires: [hub-power-b, {any: [hub-border-1, hub-border-2]}]}
+  hub-access-1:     {kind: switch, site: hub, requires: [{any: [hub-spine-1, hub-spine-2]}]}
+  hub-access-2:     {kind: switch, site: hub, requires: [{any: [hub-spine-1, hub-spine-2]}]}
+  hub-access-3:     {kind: switch, site: hub, requires: [{any: [hub-spine-1, hub-spine-2]}]}
+
+  hub-wlc-1:        {kind: wlc, site: hub, requires: [{any: [hub-spine-1, hub-spine-2]}]}
+  hub-wlc-2:        {kind: wlc, site: hub, requires: [{any: [hub-spine-1, hub-spine-2]}]}
+  hub-nac-1:        {kind: nac, site: hub, requires: [{any: [hub-spine-1, hub-spine-2]}]}
+  hub-nac-2:        {kind: nac, site: hub, requires: [{any: [hub-spine-1, hub-spine-2]}]}
+
+  hub-aps-floor:    {kind: ap-group, site: hub, weight: 20,
+                     requires: [{any: [hub-access-1, hub-access-2]}, {any: [hub-wlc-1, hub-wlc-2]}]}
+  hub-aps-office:   {kind: ap-group, site: hub, weight: 5,
+                     requires: [hub-access-3, {any: [hub-wlc-1, hub-wlc-2]}]}
+
+  hub-robots:       {kind: service, site: hub, weight: 100,
+                     requires: [hub-aps-floor, {any: [hub-nac-1, hub-nac-2]}, hub-cloud-path]}
+  hub-office-users: {kind: service, site: hub, weight: 20,
+                     requires: [hub-aps-office, {any: [hub-nac-1, hub-nac-2]}, hub-cloud-path]}
+
+  # ------------------------------------------------- hub out-of-band
+  hub-oob-lte:      {kind: circuit, site: hub}
+  hub-console:      {kind: console, site: hub, weight: 5, requires: [hub-oob-lte]}
+
+  # --------------------------------------------------------------- branch
+  br1-isp-a:        {kind: circuit, site: branch1}
+  br1-isp-b:        {kind: circuit, site: branch1}
+  br1-lte:          {kind: circuit, site: branch1}
+  br1-fw:           {kind: firewall, site: branch1, requires: [{any: [br1-isp-a, br1-isp-b, br1-lte]}]}
+  br1-vpn:          {kind: path, site: branch1, requires: [br1-fw, cloud-tgw]}
+  br1-core:         {kind: switch, site: branch1}
+  br1-access-1:     {kind: switch, site: branch1, requires: [br1-core]}
+  br1-access-2:     {kind: switch, site: branch1, requires: [br1-core]}
+  # Branch APs join the hub controllers, so they need the VPN too.
+  br1-aps:          {kind: ap-group, site: branch1, weight: 10,
+                     requires: [{any: [br1-access-1, br1-access-2]}, br1-vpn, hub-cloud-path,
+                                {any: [hub-wlc-1, hub-wlc-2]}]}
+  br1-users:        {kind: service, site: branch1, weight: 30, requires: [br1-aps]}

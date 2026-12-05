@@ -1,0 +1,3 @@
+# Bundled into the Lambda package by infra/stack.py (boto3 comes with the runtime).
+PyYAML>=6
+blast-radius @ git+https://github.com/jaredvv/blast-radius@81766adf9bdb1ae21dac41e33fe92d880377fac7

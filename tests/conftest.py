@@ -71,6 +71,9 @@ class FakeTickets:
     def comment(self, number, body):
         self.issues[number]["comments"].append(body)
 
+    def add_labels(self, number, labels):
+        self.issues[number]["labels"] += labels
+
     def close(self, number):
         self.issues[number]["state"] = "closed"
 
