@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
 from . import aws
@@ -43,24 +44,31 @@ def heartbeat_alert(name: str, status: str, last_seen: str) -> Alert:
     )
 
 
-def check(store: DynamoStore, now: datetime, limit: timedelta) -> list[Alert]:
-    """Return the firing/resolved alerts to publish, updating each heartbeat's flag."""
-    changes = []
+def check(
+    store: DynamoStore, now: datetime, limit: timedelta, publish: Callable[[list[Alert]], None] = lambda _: None
+) -> list[Alert]:
+    """Publish the firing/resolved alerts that are due, then update each heartbeat's flag.
+
+    Publishing comes first: if it fails, the flag is unchanged and the next run tries
+    again. (The other way round, a failed publish would be forgotten for good, in
+    exactly the kind of outage this check exists to report.)
+    """
+    changes: list[tuple[str, bool, Alert]] = []
     for hb in store.heartbeats():
         name = hb["pk"].removeprefix("heartbeat#")
         silent = now - datetime.fromisoformat(hb["last_seen"]) > limit
         if silent and not hb.get("missing"):
-            store.set_heartbeat_missing(name, True)
-            changes.append(heartbeat_alert(name, "firing", hb["last_seen"]))
+            changes.append((name, True, heartbeat_alert(name, "firing", hb["last_seen"])))
         elif not silent and hb.get("missing"):
-            store.set_heartbeat_missing(name, False)
-            changes.append(heartbeat_alert(name, "resolved", hb["last_seen"]))
-    return changes
+            changes.append((name, False, heartbeat_alert(name, "resolved", hb["last_seen"])))
+    publish([alert for _, _, alert in changes])
+    for name, missing, _ in changes:
+        store.set_heartbeat_missing(name, missing)
+    return [alert for _, _, alert in changes]
 
 
 def handler(event=None, context=None) -> int:
-    changes = check(DynamoStore(aws.table()), datetime.now(UTC), max_silence())
-    aws.publish(changes)
+    changes = check(DynamoStore(aws.table()), datetime.now(UTC), max_silence(), publish=aws.publish)
     for c in changes:
         log.info("heartbeat %s %s", c.labels["env"], c.status)
     return len(changes)

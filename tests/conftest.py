@@ -9,6 +9,7 @@ from moto import mock_aws
 from alarm_to_ticket import aws
 
 WEBHOOK_TOKEN = "test-webhook-token"
+OPERATOR_TOKEN = "test-operator-token"
 
 
 @pytest.fixture(autouse=True)
@@ -38,6 +39,11 @@ def cloud(monkeypatch):
             Name="tokens", SecretString=json.dumps({"webhook_token": WEBHOOK_TOKEN, "github_token": "gh"})
         )
         monkeypatch.setenv("SECRET_ARN", secret["ARN"])
+        operators = boto3.client("secretsmanager").create_secret(
+            Name="operators",
+            SecretString=json.dumps({"name": "oncall", "token": OPERATOR_TOKEN, "operators": {"alice": "alice-token"}}),
+        )
+        monkeypatch.setenv("OPERATOR_SECRET_ARN", operators["ARN"])
         boto3.client("events").create_event_bus(Name="alarms")
 
         published = []

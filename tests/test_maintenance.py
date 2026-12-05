@@ -7,7 +7,7 @@ from blast_radius.model import from_dict
 from alarm_to_ticket import maintenance
 from alarm_to_ticket.maintenance import BadRequest, handle, plan
 from alarm_to_ticket.store import MemoryStore
-from conftest import WEBHOOK_TOKEN
+from conftest import OPERATOR_TOKEN, WEBHOOK_TOKEN
 
 NOW = datetime(2026, 12, 5, 22, 0, tzinfo=UTC)
 TOPO = from_dict({"nodes": {"core": {}, "fw": {"requires": ["core"]}, "vpn": {"requires": ["fw"]}, "lone": {}}})
@@ -100,14 +100,53 @@ def test_bad_requests_are_400_and_unknown_routes_404():
     assert call(store, "PUT /suppressions")[0] == 404
 
 
-def test_handler_requires_the_webhook_token(cloud, monkeypatch):
+def test_bad_input_is_400_not_500():
+    store = MemoryStore()
+    for payload in (
+        {"reason": "r", "match": {"a": "b"}, "duration_minutes": "abc"},
+        {"reason": "r", "match": {"a": "b"}, "duration_minutes": 10**30},
+        {"reason": "r", "nodes": [{"x": 1}], "duration_minutes": 5},
+        [],
+        "just a string",
+    ):
+        assert call(store, "POST /suppressions", payload)[0] == 400, payload
+    assert store.suppressions() == []
+
+
+@pytest.fixture
+def operator_api(cloud, monkeypatch):
     from alarm_to_ticket import runtime
 
     runtime.store.cache_clear()
     monkeypatch.setattr(runtime, "topology", lambda: TOPO)
-    event = {"routeKey": "POST /suppressions", "body": json.dumps(body()), "headers": {}}
-    assert maintenance.handler(event)["statusCode"] == 401
-    event["headers"] = {"Authorization": f"Bearer {WEBHOOK_TOKEN}"}
-    assert maintenance.handler(event)["statusCode"] == 201
-    assert len(runtime.store().suppressions()) == 1
+    yield runtime
     runtime.store.cache_clear()
+
+
+def post(token, **extra):
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    event = {"routeKey": "POST /suppressions", "body": json.dumps(body(**extra)), "headers": headers}
+    resp = maintenance.handler(event)
+    return resp["statusCode"], json.loads(resp["body"])
+
+
+def test_webhook_token_cannot_create_windows(operator_api):
+    """The Alertmanager credential must not be able to silence alerts."""
+    assert post(None)[0] == 401
+    assert post("wrong")[0] == 401
+    assert post(WEBHOOK_TOKEN)[0] == 401
+    assert post("tökén")[0] == 401  # non-ASCII is a 401, not a crash
+    assert operator_api.store().suppressions() == []
+
+
+def test_created_by_comes_from_the_token_not_the_body(operator_api):
+    status, out = post(OPERATOR_TOKEN, created_by="someone-else")
+    assert (status, out["suppression"]["created_by"]) == (201, "oncall")
+    status, out = post("alice-token")
+    assert (status, out["suppression"]["created_by"]) == (201, "alice")
+    assert sorted(s.created_by for s in operator_api.store().suppressions()) == ["alice", "oncall"]
+
+
+def test_explicit_window_over_the_limit_is_rejected():
+    with pytest.raises(BadRequest, match="limited to 7 days"):
+        plan(body(starts="2026-12-06T00:00:00+00:00", ends="2026-12-14T00:00:00+00:00"), TOPO, NOW)

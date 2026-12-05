@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Small, dependency-free mutation test for the engine, store, routing and maintenance code.
+"""Small, dependency-free mutation test for the engine, store, routing, maintenance and auth code.
 
 Plants one deliberate bug at a time, runs the tests, and expects them to fail.
 A mutant that survives means the tests can't tell the buggy code from the
@@ -16,6 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src" / "alarm_to_ticket"
+NL = "\n"
 
 # (file, original snippet, mutated snippet, what the bug means)
 MUTANTS = [
@@ -38,12 +39,6 @@ MUTANTS = [
         "if rec.flaps > self.settings.flap_threshold:",
         "flapping label applied late",
     ),
-    (
-        "engine.py",
-        'rec.state = "folded" if rec.parent else "open"',
-        'rec.state = "open"',
-        "re-fired child escapes its parent ticket",
-    ),
     # folding and ordering
     (
         "engine.py",
@@ -59,13 +54,30 @@ MUTANTS = [
     ),
     (
         "engine.py",
-        'elif rec.state == "folded" and rec.parent not in records:',
+        'elif rec.state == "folded" and self._orphaned(rec):',
         "elif False:",
         "orphaned children never get their own ticket",
     ),
-    ("engine.py", "        self._link_children(rec, number)\n", "", "earlier downstream tickets not linked to root"),
+    (
+        "engine.py",
+        " or parent.issue != rec.parent_issue",
+        "",
+        "child stays folded under a parent that closed and re-fired",
+    ),
+    ("engine.py", "        self._link_children(rec, number)" + NL, "", "earlier downstream tickets not linked to root"),
     # maintenance
-    ("engine.py", "window = self._suppressed_by(rec.labels, now)", "window = None", "maintenance windows ignored"),
+    (
+        "engine.py",
+        "            window = self._suppressed_by(rec.labels, now)" + NL + "            if window:" + NL,
+        "            window = None" + NL + "            if window:" + NL,
+        "maintenance windows ignored on arrival",
+    ),
+    (
+        "engine.py",
+        "        window = self._suppressed_by(rec.labels, now)" + NL + "        if window:" + NL,
+        "        window = None" + NL + "        if window:" + NL,
+        "window created after the alert doesn't cover it",
+    ),
     ("store.py", "return bool(self.match)", "return True", "an unscoped window suppresses everything"),
     ("store.py", "<= now < datetime", "<= now <= datetime", "window still active at its end time"),
     ("maintenance.py", "covered |= impact(topology, nodes).down", "pass", "include_downstream ignored"),
@@ -75,20 +87,125 @@ MUTANTS = [
         "if ends - starts > MAX_WINDOW * 2:",
         "window length limit not enforced",
     ),
+    (
+        "maintenance.py",
+        "        created_by=created_by,",
+        '        created_by=str(body.get("created_by", created_by)),',
+        "audit trail taken from the request body",
+    ),
+    (
+        "maintenance.py",
+        "operator_for(bearer(headers), aws.operator_secret())",
+        'operator_for(bearer(headers), {"token": aws.secrets()["webhook_token"]})',
+        "maintenance API accepts the webhook token",
+    ),
     # concurrency
     (
         "store.py",
-        "if current is None or current.version != record.version:",
-        "if current is None:",
-        "memory store ignores versions",
+        "current.version != record.version:"
+        + NL
+        + "            raise Conflict(record.fingerprint)"
+        + NL
+        + "        record.version += 1",
+        "False:" + NL + "            raise Conflict(record.fingerprint)" + NL + "        record.version += 1",
+        "memory store save ignores versions",
     ),
     (
         "store.py",
-        'ConditionExpression="version = :expected"',
-        'ConditionExpression="version >= :expected"',
+        "current.version != record.version:"
+        + NL
+        + "            raise Conflict(record.fingerprint)"
+        + NL
+        + "        del self.records",
+        "False:" + NL + "            raise Conflict(record.fingerprint)" + NL + "        del self.records",
+        "memory store delete ignores versions",
+    ),
+    (
+        "store.py",
+        'UpdateExpression="SET doc = :doc, version = :next, expires_at = :exp",'
+        + NL
+        + '                ConditionExpression="version = :expected",',
+        'UpdateExpression="SET doc = :doc, version = :next, expires_at = :exp",'
+        + NL
+        + '                ConditionExpression="version >= :expected",',
         "dynamo store accepts stale writes",
     ),
-    ("engine.py", "                rec = fresh\n", "", "conflict retry re-applies onto stale state"),
+    (
+        "store.py",
+        'ConditionExpression="version = :expected",'
+        + NL
+        + '                ExpressionAttributeValues={":expected": record.version},',
+        'ConditionExpression="version >= :expected",'
+        + NL
+        + '                ExpressionAttributeValues={":expected": record.version},',
+        "dynamo store accepts stale deletes",
+    ),
+    ("engine.py", "                rec = fresh" + NL, "", "conflict retry re-applies onto stale state"),
+    (
+        "engine.py",
+        '            fresh.state = "closing"' + NL + "            self.store.save(fresh)" + NL,
+        "",
+        "re-fire during the GitHub close is lost",
+    ),
+    (
+        "engine.py",
+        "return parse_ts(alert.starts_at) <= parse_ts(tomb)",
+        "return False",
+        "late firing for a resolved episode opens a ticket",
+    ),
+    (
+        "engine.py",
+        "self.store.put_tombstone(alert.fingerprint, alert.starts_at, now)",
+        "pass",
+        "resolve that arrives first is forgotten",
+    ),
+    # failure isolation and liveness
+    (
+        "engine.py",
+        "                except Exception as err:",
+        "                except ValueError as err:",
+        "one failing record stops the whole sweep",
+    ),
+    (
+        "engine.py",
+        "            except TicketGone:" + NL + "                log.info",
+        "            except KeyError:" + NL + "                log.info",
+        "a deleted issue wedges its record",
+    ),
+    (
+        "engine.py",
+        "if budget is not None and self.clock() - started >= budget.total_seconds():",
+        "if False:",
+        "sweep ignores its time budget",
+    ),
+    (
+        "store.py",
+        '":exp": int((datetime.fromisoformat(record.last_seen)',
+        '":exp": int((datetime.fromisoformat(record.first_seen)',
+        "long-lived alerts expire under their ticket",
+    ),
+    (
+        "heartbeat.py",
+        "    publish([alert for _, _, alert in changes])"
+        + NL
+        + "    for name, missing, _ in changes:"
+        + NL
+        + "        store.set_heartbeat_missing(name, missing)"
+        + NL,
+        "    for name, missing, _ in changes:"
+        + NL
+        + "        store.set_heartbeat_missing(name, missing)"
+        + NL
+        + "    publish([alert for _, _, alert in changes])"
+        + NL,
+        "failed heartbeat publish is forgotten",
+    ),
+    (
+        "ingest.py",
+        "hmac.compare_digest(supplied.encode(), expected.encode())",
+        "hmac.compare_digest(supplied, expected)",
+        "non-ASCII token crashes auth",
+    ),
     # severity
     ("routing.py", 'sev = min(sev, rule["sev"])', 'sev = rule["sev"]', "impact can lower severity"),
     ("routing.py", 'key=lambda r: -r["min_weight"]', 'key=lambda r: r["min_weight"]', "lowest impact rule wins"),

@@ -24,10 +24,17 @@ def _response(status: int, body: dict) -> dict:
     return {"statusCode": status, "headers": {"content-type": "application/json"}, "body": json.dumps(body)}
 
 
+def bearer(headers: dict) -> str:
+    return (headers.get("authorization") or "").removeprefix("Bearer ").strip()
+
+
+def token_matches(supplied: str, expected: str) -> bool:
+    # Constant-time, and on bytes: compare_digest rejects non-ASCII str with TypeError (a 500).
+    return bool(supplied) and bool(expected) and hmac.compare_digest(supplied.encode(), expected.encode())
+
+
 def authorized(headers: dict) -> bool:
-    supplied = (headers.get("authorization") or "").removeprefix("Bearer ").strip()
-    expected = aws.secrets()["webhook_token"]
-    return bool(supplied) and hmac.compare_digest(supplied, expected)
+    return token_matches(bearer(headers), aws.secrets()["webhook_token"])
 
 
 def handler(event: dict, context=None) -> dict:

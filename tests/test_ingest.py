@@ -18,6 +18,7 @@ def request(body, token=WEBHOOK_TOKEN, b64=False):
 def test_rejects_missing_or_wrong_token(cloud):
     assert ingest.handler(request(alertmanager_payload(am_alert()), token=None))["statusCode"] == 401
     assert ingest.handler(request(alertmanager_payload(am_alert()), token="nope"))["statusCode"] == 401
+    assert ingest.handler(request(alertmanager_payload(am_alert()), token="tökén"))["statusCode"] == 401
     assert cloud == []
 
 

@@ -3,13 +3,14 @@
 Two implementations of one interface:
 
 * DynamoStore: production. One table; each item is a JSON document plus a
-  version number. Every update is conditional on the version it read, so two
-  Lambdas racing on the same alert can't overwrite each other: the loser gets
-  Conflict, raises, and EventBridge retries it against fresh state.
+  version number. Every update and delete is conditional on the version it
+  read, so two Lambdas racing on the same alert can't overwrite each other: the
+  loser gets Conflict and retries against fresh state.
 * MemoryStore: the same behaviour in a dict, for the replay harness and tests.
 
 Keys:
     alert#<fingerprint>       Record
+    tombstone#<fingerprint>   when an alert last resolved (so a late, out-of-order firing is ignored)
     suppress#<id>             Suppression
     heartbeat#<name>          last_seen, missing
 """
@@ -23,7 +24,8 @@ from typing import Protocol
 
 from botocore.exceptions import ClientError
 
-RECORD_TTL = timedelta(days=30)  # safety net so abandoned items expire
+RECORD_TTL = timedelta(days=30)  # safety net: refreshed on every write, so only abandoned items expire
+TOMBSTONE_TTL = timedelta(days=1)
 
 
 class Conflict(Exception):
@@ -35,13 +37,14 @@ class Record:
     fingerprint: str
     alertname: str
     labels: dict[str, str]
-    state: str  # pending | open | folded | suppressed | resolving
+    state: str  # pending | open | folded | suppressed | resolving | closing
     first_seen: str
     last_seen: str
     pending_since: str | None = None
     resolved_at: str | None = None
     issue: int | None = None
     parent: str | None = None  # fingerprint of the record this one is folded into
+    parent_issue: int | None = None  # that record's ticket when we folded (it may since have closed and re-fired)
     severity: int | None = None
     occurrences: int = 1
     flaps: int = 0
@@ -88,7 +91,9 @@ class Store(Protocol):
     def get(self, fingerprint: str) -> Record | None: ...
     def create(self, record: Record) -> bool: ...
     def save(self, record: Record) -> None: ...
-    def delete(self, fingerprint: str) -> None: ...
+    def delete(self, record: Record) -> None: ...  # only if unchanged since read, else Conflict
+    def put_tombstone(self, fingerprint: str, starts_at: str, now: datetime) -> None: ...
+    def tombstone(self, fingerprint: str) -> str | None: ...
     def active(self) -> list[Record]: ...
     def suppressions(self) -> list[Suppression]: ...
     def put_suppression(self, s: Suppression) -> None: ...
@@ -99,6 +104,16 @@ def ts(dt: datetime) -> str:
     return dt.isoformat(timespec="seconds")
 
 
+def parse_ts(value: str) -> datetime:
+    """ISO 8601 as Alertmanager sends it: 'Z' suffix, up to nanosecond fractions."""
+    value = value.strip().replace("Z", "+00:00")
+    if "." in value:
+        head, rest = value.split(".", 1)
+        digits = len(rest) - len(rest.lstrip("0123456789"))
+        value = f"{head}.{rest[:digits][:6].ljust(6, '0')}{rest[digits:]}"
+    return datetime.fromisoformat(value)
+
+
 # --------------------------------------------------------------------- memory
 
 
@@ -106,6 +121,7 @@ class MemoryStore:
     def __init__(self) -> None:
         self.records: dict[str, Record] = {}
         self.windows: dict[str, Suppression] = {}
+        self.tombstones: dict[str, str] = {}
 
     def get(self, fingerprint: str) -> Record | None:
         r = self.records.get(fingerprint)
@@ -125,8 +141,17 @@ class MemoryStore:
         record.version += 1
         self.records[record.fingerprint] = replace(record, labels=dict(record.labels))
 
-    def delete(self, fingerprint: str) -> None:
-        self.records.pop(fingerprint, None)
+    def delete(self, record: Record) -> None:
+        current = self.records.get(record.fingerprint)
+        if current is None or current.version != record.version:
+            raise Conflict(record.fingerprint)
+        del self.records[record.fingerprint]
+
+    def put_tombstone(self, fingerprint: str, starts_at: str, now: datetime) -> None:
+        self.tombstones[fingerprint] = starts_at
+
+    def tombstone(self, fingerprint: str) -> str | None:
+        return self.tombstones.get(fingerprint)
 
     def active(self) -> list[Record]:
         return [self.get(fp) for fp in sorted(self.records)]
@@ -182,12 +207,13 @@ class DynamoStore:
         try:
             self.table.update_item(
                 Key=self._key(record.fingerprint),
-                UpdateExpression="SET doc = :doc, version = :next",
+                UpdateExpression="SET doc = :doc, version = :next, expires_at = :exp",
                 ConditionExpression="version = :expected",
                 ExpressionAttributeValues={
                     ":doc": record.to_json(),
                     ":next": record.version + 1,
                     ":expected": record.version,
+                    ":exp": int((datetime.fromisoformat(record.last_seen) + RECORD_TTL).timestamp()),
                 },
             )
         except ClientError as err:
@@ -196,8 +222,30 @@ class DynamoStore:
             raise
         record.version += 1
 
-    def delete(self, fingerprint: str) -> None:
-        self.table.delete_item(Key=self._key(fingerprint))
+    def delete(self, record: Record) -> None:
+        try:
+            self.table.delete_item(
+                Key=self._key(record.fingerprint),
+                ConditionExpression="version = :expected",
+                ExpressionAttributeValues={":expected": record.version},
+            )
+        except ClientError as err:
+            if err.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                raise Conflict(record.fingerprint) from err
+            raise
+
+    def put_tombstone(self, fingerprint: str, starts_at: str, now: datetime) -> None:
+        self.table.put_item(
+            Item={
+                "pk": f"tombstone#{fingerprint}",
+                "starts_at": starts_at,
+                "expires_at": int((now + TOMBSTONE_TTL).timestamp()),
+            }
+        )
+
+    def tombstone(self, fingerprint: str) -> str | None:
+        item = self.table.get_item(Key={"pk": f"tombstone#{fingerprint}"}, ConsistentRead=True).get("Item")
+        return item["starts_at"] if item else None
 
     def _scan(self, prefix: str) -> list[dict]:
         # Fine at lab/branch scale. At thousands of active alerts, add a GSI on

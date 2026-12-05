@@ -6,7 +6,7 @@ import pytest
 
 from alarm_to_ticket import runtime, ticketer
 from alarm_to_ticket.alerts import Alert
-from alarm_to_ticket.store import DynamoStore
+from alarm_to_ticket.store import Conflict, DynamoStore
 
 
 @pytest.fixture
@@ -64,3 +64,32 @@ def test_github_failure_propagates_for_eventbridge_retry(cloud, monkeypatch):
     assert DynamoStore(runtime.store().table).get("fp1").state == "pending"
     for fn in (runtime.store, runtime.topology, runtime.engine):
         fn.cache_clear()
+
+
+def test_conflicts_are_retried_in_process(wired, monkeypatch):
+    engine = runtime.engine()
+    real = engine.on_alert
+    calls = []
+
+    def flaky(alert, now):
+        calls.append(1)
+        if len(calls) < 3:
+            raise Conflict(alert.fingerprint)
+        return real(alert, now)
+
+    monkeypatch.setattr(engine, "on_alert", flaky)
+    monkeypatch.setattr("alarm_to_ticket.ticketer.time.sleep", lambda s: None)
+    assert ticketer.handler(event("firing")).startswith("opened #1")
+    assert len(calls) == 3
+
+
+def test_sweep_errors_fail_the_invocation_after_finishing(wired, monkeypatch):
+    from alarm_to_ticket.engine import Outcome
+
+    monkeypatch.setattr(
+        runtime.engine(),
+        "sweep",
+        lambda now: [Outcome("opened", "a", 1), Outcome("error", "b", 2, "ConnectionError: 502")],
+    )
+    with pytest.raises(ticketer.SweepErrors, match="1 record"):
+        ticketer.sweep_handler()

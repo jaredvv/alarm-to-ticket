@@ -26,8 +26,10 @@ class BadRequest(ValueError):
     pass
 
 
-def plan(body: dict, topology, now: datetime) -> Suppression:
+def plan(body: dict, topology, now: datetime, created_by: str = "api") -> Suppression:
     """Validate a request and work out exactly what it covers. Raises BadRequest."""
+    if not isinstance(body, dict):
+        raise BadRequest("body must be a JSON object")
     reason = str(body.get("reason", "")).strip()
     if not reason:
         raise BadRequest("reason is required")
@@ -35,8 +37,8 @@ def plan(body: dict, topology, now: datetime) -> Suppression:
     if not isinstance(match, dict) or not all(isinstance(v, str) for v in match.values()):
         raise BadRequest("match must be a mapping of label -> string")
     nodes = body.get("nodes") or []
-    if not isinstance(nodes, list):
-        raise BadRequest("nodes must be a list")
+    if not isinstance(nodes, list) or not all(isinstance(n, str) for n in nodes):
+        raise BadRequest("nodes must be a list of node names")
     if not match and not nodes:
         raise BadRequest("give match labels, nodes, or both; a window can't cover everything")
 
@@ -46,9 +48,14 @@ def plan(body: dict, topology, now: datetime) -> Suppression:
     except ValueError as err:
         raise BadRequest(f"bad timestamp: {err}") from err
     if ends is None:
-        minutes = int(body.get("duration_minutes", 0))
+        try:
+            minutes = int(body.get("duration_minutes", 0))
+        except (TypeError, ValueError) as err:
+            raise BadRequest("duration_minutes must be a whole number") from err
         if minutes <= 0:
             raise BadRequest("give ends or duration_minutes")
+        if minutes > MAX_WINDOW / timedelta(minutes=1):
+            raise BadRequest(f"windows are limited to {MAX_WINDOW.days} days")
         ends = starts + timedelta(minutes=minutes)
     for t in (starts, ends):
         if t.tzinfo is None:
@@ -82,7 +89,7 @@ def plan(body: dict, topology, now: datetime) -> Suppression:
         match={str(k): v for k, v in match.items()},
         nodes=sorted(nodes),
         covered=covered,
-        created_by=str(body.get("created_by", "api")),
+        created_by=created_by,  # from the authenticated token, never from the request body
     )
 
 
@@ -90,7 +97,7 @@ def _response(status: int, body) -> dict:
     return {"statusCode": status, "headers": {"content-type": "application/json"}, "body": json.dumps(body)}
 
 
-def handle(event: dict, store: Store, topology, now: datetime) -> dict:
+def handle(event: dict, store: Store, topology, now: datetime, operator: str = "api") -> dict:
     route = event.get("routeKey", "")
     if route == "GET /suppressions":
         windows = [s.__dict__ for s in store.suppressions() if datetime.fromisoformat(s.ends) > now]
@@ -103,11 +110,11 @@ def handle(event: dict, store: Store, topology, now: datetime) -> dict:
     if route == "POST /suppressions":
         try:
             body = json.loads(event.get("body") or "{}")
-            window = plan(body, topology, now)
+            window = plan(body, topology, now, created_by=operator)
         except (json.JSONDecodeError, BadRequest) as err:
             return _response(400, {"error": str(err)})
         preview = {"suppression": window.__dict__, "covers_nodes": len(window.covered)}
-        if body.get("dry_run"):
+        if body.get("dry_run"):  # anything truthy previews: the safe side
             return _response(200, {"dry_run": True, **preview})
         store.put_suppression(window)
         return _response(201, preview)
@@ -115,11 +122,28 @@ def handle(event: dict, store: Store, topology, now: datetime) -> dict:
     return _response(404, {"error": f"no route {route}"})
 
 
+def operator_for(token: str, secret: dict) -> str | None:
+    """Who a token belongs to. The operator secret is {"name": ..., "token": ...}, plus
+    optionally {"operators": {"alice": "<token>", ...}} for one token per person."""
+    from .ingest import token_matches
+
+    named = dict(secret.get("operators") or {})
+    if secret.get("token"):
+        named.setdefault(secret.get("name") or "operator", secret["token"])
+    for name, expected in sorted(named.items()):
+        if token_matches(token, str(expected)):
+            return name
+    return None
+
+
 def handler(event: dict, context=None) -> dict:
-    from . import runtime
-    from .ingest import authorized
+    from . import aws, runtime
+    from .ingest import bearer
 
     headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
-    if not authorized(headers):
+    # Its own token, not the Alertmanager webhook's: anyone who can read the
+    # Alertmanager config must not be able to silence alerts.
+    operator = operator_for(bearer(headers), aws.operator_secret())
+    if operator is None:
         return _response(401, {"error": "unauthorized"})
-    return handle(event, runtime.store(), runtime.topology(), datetime.now(UTC))
+    return handle(event, runtime.store(), runtime.topology(), datetime.now(UTC), operator)

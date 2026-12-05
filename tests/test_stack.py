@@ -83,14 +83,46 @@ def test_api_routes_are_exactly_these_and_throttled(template):
     )
 
 
-def test_heartbeat_cannot_read_the_secret(template):
-    policies = template.find_resources("AWS::IAM::Policy")
-    readers = [
-        name
-        for name, p in policies.items()
-        if any(
-            "secretsmanager:GetSecretValue" in (s["Action"] if isinstance(s["Action"], list) else [s["Action"]])
-            for s in p["Properties"]["PolicyDocument"]["Statement"]
-        )
-    ]
-    assert sorted(r.split("ServiceRole")[0] for r in readers) == ["Ingest", "Maintenance", "Sweeper", "Ticketer"]
+def _secret_readers(template) -> dict[str, list[str]]:
+    """secret logical id -> function names whose role can read it."""
+    secrets = template.find_resources("AWS::SecretsManager::Secret")
+    readers: dict[str, list[str]] = {sid: [] for sid in secrets}
+    for name, p in template.find_resources("AWS::IAM::Policy").items():
+        for st in p["Properties"]["PolicyDocument"]["Statement"]:
+            actions = st["Action"] if isinstance(st["Action"], list) else [st["Action"]]
+            if "secretsmanager:GetSecretValue" in actions:
+                readers[st["Resource"]["Ref"]].append(name.split("ServiceRole")[0])
+    return {sid: sorted(r) for sid, r in readers.items()}
+
+
+def test_each_secret_is_readable_only_by_the_functions_that_need_it(template):
+    readers = {sid.rstrip("0123456789ABCDEF"): r for sid, r in _secret_readers(template).items()}
+    assert readers == {
+        "Tokens": ["Ingest", "Sweeper", "Ticketer"],  # webhook auth and GitHub
+        "OperatorTokens": ["Maintenance"],  # the webhook token can't create suppression windows
+    }
+
+
+def test_ticketer_function_errors_reach_the_dlq(template):
+    """EventBridge's own retry/DLQ only covers delivery. Function errors need Lambda's on-failure destination."""
+    configs = template.find_resources("AWS::Lambda::EventInvokeConfig")
+    by_fn = {
+        c["Properties"]["FunctionName"]["Ref"].rstrip("0123456789ABCDEF"): c["Properties"] for c in configs.values()
+    }
+    ticketer = by_fn["Ticketer"]
+    assert ticketer["MaximumRetryAttempts"] == 2
+    assert ticketer["MaximumEventAgeInSeconds"] == 7200
+    dlq = next(iter(template.find_resources("AWS::SQS::Queue")))
+    assert ticketer["DestinationConfig"]["OnFailure"]["Destination"] == {"Fn::GetAtt": [dlq, "Arn"]}
+    assert by_fn["Sweeper"]["MaximumRetryAttempts"] == 0  # the next scheduled sweep is the retry
+
+
+def test_sweeper_has_room_for_its_budget(template):
+    template.has_resource_properties(
+        "AWS::Lambda::Function",
+        {
+            "Handler": "alarm_to_ticket.ticketer.sweep_handler",
+            "Timeout": 120,
+            "Environment": {"Variables": Match.object_like({"SWEEP_BUDGET_SECONDS": "45"})},
+        },
+    )

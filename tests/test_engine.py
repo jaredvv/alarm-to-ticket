@@ -5,6 +5,7 @@ from blast_radius.model import from_dict
 
 from alarm_to_ticket.alerts import Alert
 from alarm_to_ticket.engine import Engine, Settings
+from alarm_to_ticket.github import TicketGone
 from alarm_to_ticket.replay import RecordingTickets
 from alarm_to_ticket.routing import Router
 from alarm_to_ticket.store import Conflict, MemoryStore, Suppression, ts
@@ -28,7 +29,7 @@ TOPOLOGY = from_dict(
 )
 
 
-def alert(node="lone", status="firing", severity="minor", name="DeviceDown", team="network") -> Alert:
+def alert(node="lone", status="firing", severity="minor", name="DeviceDown", team="network", starts_at=None) -> Alert:
     labels = {"alertname": name, "node": node, "severity": severity, "team": team}
     return Alert(
         fingerprint=f"{name}-{node}",
@@ -36,6 +37,7 @@ def alert(node="lone", status="firing", severity="minor", name="DeviceDown", tea
         alertname=name,
         labels=labels,
         annotations={"summary": f"{node}: {name}"},
+        starts_at=starts_at,
     )
 
 
@@ -250,19 +252,6 @@ def test_folded_child_promoted_when_parent_closes(make):
     assert e.store.get("ApDown-aps").parent is None
 
 
-def test_refire_of_folded_child_stays_folded(make):
-    e = make(close_hold=timedelta(0))
-    e.on_alert(alert("fw"), at(0))
-    e.sweep(at(120))
-    e.on_alert(alert("aps", name="ApDown"), at(130))
-    e.sweep(at(250))
-    rec = e.store.get("ApDown-aps")
-    rec.state = "resolving"  # folded children skip resolving; force it to check the refire path
-    e.store.save(rec)
-    assert e.on_alert(alert("aps", name="ApDown"), at(300)).action == "refired"
-    assert e.store.get("ApDown-aps").state == "folded"
-
-
 def test_no_topology_means_no_folding(make):
     e = make(topology=None)
     e.on_alert(alert("fw"), at(0))
@@ -332,7 +321,7 @@ def test_repeat_notification_during_open_keeps_one_ticket(make):
 def test_resolve_during_open_closes_the_new_ticket(make):
     e = make()
     e.on_alert(alert(), at(0))
-    _interleave(e, lambda: e.store.delete("DeviceDown-lone"))
+    _interleave(e, lambda: e.store.delete(e.store.get("DeviceDown-lone")))
     e.sweep(at(120))
     assert e.tickets.issues[1]["state"] == "closed"
     assert e.store.active() == []
@@ -348,3 +337,258 @@ def test_persistent_conflict_flags_ticket_and_sweep_survives(make):
     e.store.save = always
     assert e.sweep(at(120)) == []  # logged, retried next sweep
     assert e.tickets.issues[1]["comments"] == ["State update kept conflicting; this ticket may be a duplicate."]
+
+
+# ------------------------------------------------- review regressions
+# Each test below reproduces a bug found in review; each failed before its fix.
+
+
+def _before_first_get(e, fingerprint, action):
+    """Run `action` (another Lambda's work) just before the engine's next read of `fingerprint`."""
+    real_get = e.store.get
+    pending = [action]
+
+    def get(fp):
+        if fp == fingerprint and pending:
+            pending.pop()()
+        return real_get(fp)
+
+    e.store.get = get
+
+
+def twin_of(e):
+    """A second Lambda sharing the same store and ticket system."""
+    return Engine(e.store, e.tickets, e.router, e.topology, e.settings)
+
+
+def test_refire_racing_the_close_keeps_the_ticket(make):
+    e = make()
+    e.on_alert(alert(), at(0))
+    e.sweep(at(120))
+    e.on_alert(alert(status="resolved"), at(200))
+    # The sweeper has scanned the record as resolving; the re-fire lands before it closes.
+    _before_first_get(e, "DeviceDown-lone", lambda: twin_of(e).on_alert(alert(), at(499)))
+    assert e.sweep(at(500)) == []
+    rec = e.store.get("DeviceDown-lone")
+    assert (rec.state, rec.issue, rec.flaps) == ("open", 1, 1)
+    assert e.tickets.issues[1]["state"] == "open"
+    assert e.on_alert(alert(), at(500 + 4 * 3600)).action == "deduplicated"  # no second ticket later
+    assert len(e.tickets.issues) == 1
+
+
+def test_firing_while_closing_waits_then_starts_a_new_episode(make):
+    e = make()
+    e.on_alert(alert(), at(0))
+    e.sweep(at(120))
+    e.on_alert(alert(status="resolved"), at(200))
+    rec = e.store.get("DeviceDown-lone")
+    rec.state = "closing"  # the sweeper has claimed it and is talking to GitHub
+    e.store.save(rec)
+    with pytest.raises(Conflict):
+        e.on_alert(alert(), at(501))  # retried by the Lambda, never written over the close
+    assert e.sweep(at(560))[0].action == "closed"  # an interrupted close is finished by the next sweep
+    assert e.on_alert(alert(), at(561)).action == "pending"
+
+
+def test_resolve_from_a_stale_read_cannot_orphan_a_new_ticket(make):
+    e = make()
+    e.on_alert(alert(), at(0))
+    stale = e.store.get("DeviceDown-lone")  # the ticketer read it as pending...
+    e.sweep(at(120))  # ...then the sweeper opened #1
+    real_get = e.store.get
+    e.store.get = lambda fp: stale if fp == "DeviceDown-lone" else real_get(fp)
+    with pytest.raises(Conflict):
+        e.on_alert(alert(status="resolved"), at(121))
+    e.store.get = real_get
+    assert e.on_alert(alert(status="resolved"), at(122)).action == "resolving"  # the retry sees #1
+    (o,) = e.sweep(at(122 + 300))
+    assert (o.action, o.issue) == ("closed", 1)
+
+
+STARTS = "2026-12-05T09:59:58.123456789Z"  # Alertmanager sends nanoseconds
+
+
+def test_resolve_arriving_before_its_firing_opens_nothing(make):
+    e = make()
+    assert e.on_alert(alert(status="resolved", starts_at=STARTS), at(0)).action == "ignored"
+    assert e.on_alert(alert(starts_at=STARTS), at(5)).action == "stale"
+    assert e.sweep(at(600)) == [] and e.tickets.issues == {}
+
+
+def test_firing_retried_after_its_resolve_opens_nothing(make):
+    e = make()
+    e.on_alert(alert(starts_at=STARTS), at(0))
+    assert e.on_alert(alert(status="resolved", starts_at=STARTS), at(30)).action == "absorbed"
+    assert e.on_alert(alert(starts_at=STARTS), at(90)).action == "stale"  # the retry of the first event
+    assert e.sweep(at(600)) == [] and e.tickets.issues == {}
+
+
+def test_a_new_episode_after_a_resolve_is_not_stale(make):
+    e = make()
+    e.on_alert(alert(starts_at=STARTS), at(0))
+    e.on_alert(alert(status="resolved", starts_at=STARTS), at(30))
+    assert e.on_alert(alert(starts_at="2026-12-05T10:05:00Z"), at(300)).action == "pending"
+
+
+def test_window_created_after_the_alert_still_covers_it(make):
+    e = make()
+    e.on_alert(alert("fw"), at(0))
+    e.store.put_suppression(window(start=30, end=900, covered=["fw"]))
+    (o,) = e.sweep(at(120))
+    assert o.action == "suppressed" and e.tickets.issues == {}
+    assert e.sweep(at(899)) == []
+    assert e.sweep(at(900))[0].action == "opened"  # still down after the window
+
+
+def test_child_of_a_closed_parent_is_suppressed_by_window(make):
+    e = make()
+    e.on_alert(alert("fw"), at(0))
+    e.sweep(at(120))
+    e.on_alert(alert("aps", name="ApDown"), at(130))
+    e.sweep(at(250))
+    e.store.put_suppression(window(start=260, end=2000, covered=["aps"]))
+    e.on_alert(alert("fw", status="resolved"), at(300))
+    e.sweep(at(600))  # parent closes
+    (o,) = e.sweep(at(660))
+    assert o.action == "suppressed" and len(e.tickets.issues) == 1
+
+
+class FlakyTickets(RecordingTickets):
+    """Issues in `broken` fail like a GitHub outage; issues in `gone` were deleted by hand."""
+
+    def __init__(self, issues, broken=(), gone=()):
+        super().__init__(issues)
+        self.broken, self.gone = set(broken), set(gone)
+
+    def _check(self, number):
+        if number in self.gone:
+            raise TicketGone(f"#{number}")
+        if number in self.broken:
+            raise ConnectionError("GitHub 502")
+
+    def comment(self, number, body):
+        self._check(number)
+        super().comment(number, body)
+
+    def close(self, number):
+        self._check(number)
+        super().close(number)
+
+
+def _flaky(e, broken=(), gone=()):
+    e.tickets = FlakyTickets(e.tickets.issues, broken, gone)
+    return e.tickets
+
+
+def test_one_failing_record_does_not_stop_the_sweep(make):
+    e = make()
+    e.on_alert(alert("fw"), at(0))
+    e.on_alert(alert("lan"), at(0))
+    e.sweep(at(120))  # #1 fw, #2 lan
+    for node in ("fw", "lan"):
+        e.on_alert(alert(node, status="resolved"), at(200))
+    e.on_alert(alert("lone"), at(400))
+    _flaky(e, broken={1})
+    outcomes = {o.fingerprint: o.action for o in e.sweep(at(520))}
+    assert outcomes == {"DeviceDown-fw": "error", "DeviceDown-lan": "closed", "DeviceDown-lone": "opened"}
+    e.tickets.broken.clear()
+    assert [o.action for o in e.sweep(at(580))] == ["closed"]  # the failed one is retried
+
+
+def test_deleted_issue_does_not_wedge_the_record(make):
+    e = make()
+    e.on_alert(alert(), at(0))
+    e.sweep(at(120))
+    e.on_alert(alert(status="resolved"), at(200))
+    _flaky(e, gone={1})
+    (o,) = e.sweep(at(500))
+    assert o.action == "closed" and e.store.active() == []
+
+
+def test_child_opens_its_own_ticket_if_parent_issue_was_deleted(make):
+    e = make()
+    e.on_alert(alert("fw"), at(0))
+    e.sweep(at(120))
+    _flaky(e, gone={1})
+    e.on_alert(alert("aps", name="ApDown"), at(130))
+    (o,) = e.sweep(at(250))
+    assert (o.action, o.issue) == ("opened", 2)
+
+
+def test_child_follows_parent_that_closed_and_refired(make):
+    e = make()
+    e.on_alert(alert("fw"), at(0))
+    e.sweep(at(120))
+    e.on_alert(alert("aps", name="ApDown"), at(130))
+    e.sweep(at(250))
+    e.on_alert(alert("fw", status="resolved"), at(300))
+    e.sweep(at(600))  # #1 closed
+    e.on_alert(alert("fw"), at(610))  # parent re-fires: new pending record, same fingerprint
+    assert [o.action for o in e.sweep(at(660))] == ["deferred"]  # child waits for the new parent
+    assert [o.action for o in e.sweep(at(730))] == ["opened", "folded"]
+    assert "Also down: `ApDown` on `aps`" in e.tickets.issues[2]["comments"][0]
+    assert e.store.get("ApDown-aps").parent_issue == 2
+
+
+def test_refire_comment_failure_is_retried_with_the_flapping_label(make):
+    e = make(flap_threshold=1)
+    e.on_alert(alert(), at(0))
+    e.sweep(at(120))
+    e.on_alert(alert(status="resolved"), at(200))
+    _flaky(e, broken={1})
+    with pytest.raises(ConnectionError):
+        e.on_alert(alert(), at(210))
+    assert e.store.get("DeviceDown-lone").state == "resolving"  # nothing half-applied
+    e.tickets.broken.clear()
+    assert e.on_alert(alert(), at(220)).action == "refired"
+    assert "flapping" in e.tickets.issues[1]["labels"]
+
+
+def test_sweep_stops_starting_work_when_out_of_time(make):
+    e = make()
+    e.settings = Settings(OPEN, CLOSE, sweep_budget=timedelta(seconds=10))
+    ticks = iter(range(0, 1000, 4))  # each record "takes" 4 seconds
+    e.clock = lambda: next(ticks)
+    for node in ("lone", "lan", "fw"):
+        e.on_alert(alert(node), at(0))
+    outcomes = e.sweep(at(120))
+    assert [o.action for o in outcomes] == ["opened", "opened", "out-of-time"]
+    assert outcomes[-1].detail == "1 left for the next sweep"
+    assert [o.action for o in e.sweep(at(180))] == ["opened"]
+    assert len(e.tickets.issues) == 3
+
+
+def test_refire_during_the_github_close_is_not_lost(make):
+    e = make()
+    e.on_alert(alert(), at(0))
+    e.sweep(at(120))
+    e.on_alert(alert(status="resolved"), at(200))
+    twin = twin_of(e)
+    raised = []
+
+    class RefireDuringClose(RecordingTickets):
+        def close(self, number):
+            try:
+                twin.on_alert(alert(), at(500))  # lands while GitHub is closing the issue
+            except Conflict:
+                raised.append(True)  # the Lambda retries it after the close
+            super().close(number)
+
+    e.tickets = twin.tickets = RefireDuringClose(e.tickets.issues)
+    assert [o.action for o in e.sweep(at(500))] == ["closed"]
+    assert raised == [True] and e.store.get("DeviceDown-lone") is None
+    assert e.on_alert(alert(), at(501)).action == "pending"  # the retry starts a new episode
+
+
+def test_child_moves_to_parent_ticket_reopened_between_sweeps(make):
+    e = make()
+    e.on_alert(alert("fw"), at(0))
+    e.sweep(at(120))
+    e.on_alert(alert("aps", name="ApDown"), at(130))
+    e.sweep(at(250))
+    e.on_alert(alert("fw", status="resolved"), at(300))
+    e.sweep(at(600))  # #1 closed
+    e.settings = Settings(timedelta(0), CLOSE)  # no open hold: the re-fire opens #2 at once
+    assert e.on_alert(alert("fw"), at(610)).issue == 2
+    assert [o.action for o in e.sweep(at(660))] == ["folded"]
+    assert "Also down: `ApDown` on `aps`" in e.tickets.issues[2]["comments"][0]

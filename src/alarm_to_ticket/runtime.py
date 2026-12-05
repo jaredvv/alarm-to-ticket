@@ -37,6 +37,7 @@ def settings() -> Settings:
         open_hold=timedelta(seconds=int(os.environ.get("OPEN_HOLD_SECONDS", "120"))),
         close_hold=timedelta(seconds=int(os.environ.get("CLOSE_HOLD_SECONDS", "300"))),
         flap_threshold=int(os.environ.get("FLAP_THRESHOLD", "3")),
+        sweep_budget=timedelta(seconds=int(os.environ.get("SWEEP_BUDGET_SECONDS", "45"))),
     )
 
 
@@ -44,7 +45,7 @@ def settings() -> Settings:
 def engine() -> Engine:
     return Engine(
         store=store(),
-        tickets=GitHubIssues(repo=os.environ["GITHUB_REPO"], token=aws.secrets()["github_token"]),
+        tickets=GitHubIssues(repo=os.environ["GITHUB_REPO"], token=lambda: aws.secrets()["github_token"]),
         router=Router.from_file(),
         topology=topology(),
         settings=settings(),

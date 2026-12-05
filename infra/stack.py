@@ -1,7 +1,7 @@
 """Serverless alarm-to-ticket pipeline.
 
 Alertmanager ─HTTPS─> API Gateway ─> ingest λ ─> EventBridge bus ─rule─> ticketer λ ─> GitHub Issues
-                          │                                                  │ (retries, then DLQ)
+                          │                                                  │ (2 retries, then DLQ)
                           └─ /suppressions ─> maintenance λ ─┐               │
                                                              v               v
                                    schedule (1 min) ─> sweeper λ <──> DynamoDB (alerts, windows, heartbeats)
@@ -35,6 +35,7 @@ from aws_cdk import aws_dynamodb as dynamodb
 from aws_cdk import aws_events as events
 from aws_cdk import aws_events_targets as targets
 from aws_cdk import aws_lambda as lambda_
+from aws_cdk import aws_lambda_destinations as destinations
 from aws_cdk import aws_logs as logs
 from aws_cdk import aws_secretsmanager as secretsmanager
 from aws_cdk import aws_sqs as sqs
@@ -126,6 +127,7 @@ class AlarmToTicketStack(Stack):
         )
 
         # webhook_token is generated; set github_token after deploy (see README).
+        # Only ingest (webhook auth) and the functions that call GitHub read this one.
         self.secret = secretsmanager.Secret(
             self,
             "Tokens",
@@ -133,6 +135,21 @@ class AlarmToTicketStack(Stack):
             generate_secret_string=secretsmanager.SecretStringGenerator(
                 secret_string_template='{"github_token": "REPLACE_ME"}',
                 generate_string_key="webhook_token",
+                exclude_punctuation=True,
+                password_length=40,
+            ),
+        )
+
+        # A separate token for the maintenance API, so the credential in the Alertmanager
+        # config can't create suppression windows. Add {"operators": {"name": "token"}}
+        # to give each person their own; created_by is recorded from the token used.
+        self.operator_secret = secretsmanager.Secret(
+            self,
+            "OperatorTokens",
+            description="alarm-to-ticket maintenance API tokens",
+            generate_secret_string=secretsmanager.SecretStringGenerator(
+                secret_string_template='{"name": "operator"}',
+                generate_string_key="token",
                 exclude_punctuation=True,
                 password_length=40,
             ),
@@ -160,21 +177,26 @@ class AlarmToTicketStack(Stack):
         env = {
             "TABLE_NAME": self.table.table_name,
             "SECRET_ARN": self.secret.secret_arn,
+            "OPERATOR_SECRET_ARN": self.operator_secret.secret_arn,
             "EVENT_BUS_NAME": self.bus.event_bus_name,
             "GITHUB_REPO": github_repo,
             "OPEN_HOLD_SECONDS": str(open_hold_seconds),
             "CLOSE_HOLD_SECONDS": str(close_hold_seconds),
+            "SWEEP_BUDGET_SECONDS": "45",  # well inside the sweeper's timeout
         }
 
         self.ingest = self._function("Ingest", "alarm_to_ticket.ingest.handler", env)
         self.ticketer = self._function("Ticketer", "alarm_to_ticket.ticketer.handler", env)
         # One sweep at a time: overlapping sweeps would just fight over the same records.
-        self.sweeper = self._function("Sweeper", "alarm_to_ticket.ticketer.sweep_handler", env, concurrency=1)
+        self.sweeper = self._function(
+            "Sweeper", "alarm_to_ticket.ticketer.sweep_handler", env, concurrency=1, timeout=Duration.seconds(120)
+        )
         self.maintenance = self._function("Maintenance", "alarm_to_ticket.maintenance.handler", env)
         self.heartbeat = self._function("Heartbeat", "alarm_to_ticket.heartbeat.handler", env)
 
-        for fn in (self.ingest, self.ticketer, self.sweeper, self.maintenance):
+        for fn in (self.ingest, self.ticketer, self.sweeper):
             self.secret.grant_read(fn)
+        self.operator_secret.grant_read(self.maintenance)
         for fn in (self.ingest, self.ticketer, self.sweeper, self.maintenance, self.heartbeat):
             self.table.grant_read_write_data(fn)
         self.bus.grant_put_events_to(self.ingest)
@@ -195,6 +217,15 @@ class AlarmToTicketStack(Stack):
         )
 
         self.dlq = sqs.Queue(self, "TicketerDlq", retention_period=Duration.days(14), enforce_ssl=True)
+        # EventBridge invokes Lambda asynchronously. The rule's retry policy and DLQ below only
+        # cover *delivery* to Lambda; once Lambda accepts the event, a function error is retried
+        # by Lambda's own async settings. Those must send failures to the DLQ too, or an alert
+        # that keeps failing is silently discarded after Lambda's retries.
+        self.ticketer.configure_async_invoke(
+            retry_attempts=2, max_event_age=Duration.hours(2), on_failure=destinations.SqsDestination(self.dlq)
+        )
+        # The next scheduled sweep is the retry.
+        self.sweeper.configure_async_invoke(retry_attempts=0)
         events.Rule(
             self,
             "AlertsToTicketer",
@@ -258,8 +289,16 @@ class AlarmToTicketStack(Stack):
         CfnOutput(self, "WebhookUrl", value=f"{api.api_endpoint}/alerts")
         CfnOutput(self, "SuppressionsUrl", value=f"{api.api_endpoint}/suppressions")
         CfnOutput(self, "SecretArn", value=self.secret.secret_arn)
+        CfnOutput(self, "OperatorSecretArn", value=self.operator_secret.secret_arn)
 
-    def _function(self, name: str, handler: str, env: dict[str, str], concurrency: int | None = None):
+    def _function(
+        self,
+        name: str,
+        handler: str,
+        env: dict[str, str],
+        concurrency: int | None = None,
+        timeout: Duration | None = None,
+    ):
         return lambda_.Function(
             self,
             name,
@@ -268,7 +307,7 @@ class AlarmToTicketStack(Stack):
             handler=handler,
             code=self.code,
             environment=env,
-            timeout=Duration.seconds(60),
+            timeout=timeout or Duration.seconds(60),
             memory_size=256,
             reserved_concurrent_executions=concurrency,
             log_group=logs.LogGroup(

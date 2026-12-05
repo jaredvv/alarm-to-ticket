@@ -3,8 +3,14 @@
 from __future__ import annotations
 
 import json
+import urllib.error
 import urllib.request
+from collections.abc import Callable
 from typing import Protocol
+
+
+class TicketGone(Exception):
+    """The issue was deleted or transferred (HTTP 404/410). Nothing more can be done on it."""
 
 
 class TicketSystem(Protocol):
@@ -15,9 +21,13 @@ class TicketSystem(Protocol):
 
 
 class GitHubIssues:
-    def __init__(self, repo: str, token: str, api: str = "https://api.github.com", timeout: float = 10):
+    def __init__(
+        self, repo: str, token: str | Callable[[], str], api: str = "https://api.github.com", timeout: float = 10
+    ):
         self.base = f"{api}/repos/{repo}/issues"
-        self.token = token
+        # A callable is read on every request, so a replaced or rotated token is picked up
+        # without waiting for the Lambda container to be recycled.
+        self._token = token if callable(token) else (lambda: token)
         self.timeout = timeout
 
     def _call(self, method: str, url: str, body: dict) -> dict:
@@ -26,14 +36,19 @@ class GitHubIssues:
             method=method,
             data=json.dumps(body).encode(),
             headers={
-                "Authorization": f"Bearer {self.token}",
+                "Authorization": f"Bearer {self._token()}",
                 "Accept": "application/vnd.github+json",
                 "X-GitHub-Api-Version": "2022-11-28",
                 "User-Agent": "alarm-to-ticket",
             },
         )
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            return json.load(resp)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return json.load(resp)
+        except urllib.error.HTTPError as err:
+            if err.code in (404, 410) and url != self.base:
+                raise TicketGone(f"{method} {url}: HTTP {err.code}") from err
+            raise
 
     def open(self, title: str, body: str, labels: list[str], assignees: list[str]) -> int:
         issue = self._call("POST", self.base, {"title": title, "body": body, "labels": labels, "assignees": assignees})
