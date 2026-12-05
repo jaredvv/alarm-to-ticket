@@ -44,7 +44,7 @@ nodes:
   hub-aps-office:   {kind: ap-group, site: hub, weight: 5,
                      requires: [hub-access-3, {any: [hub-wlc-1, hub-wlc-2]}]}
 
-  hub-robots:       {kind: service, site: hub, weight: 100,
+  hub-pos-terminals: {kind: service, site: hub, weight: 100,
                      requires: [hub-aps-floor, {any: [hub-nac-1, hub-nac-2]}, hub-cloud-path]}
   hub-office-users: {kind: service, site: hub, weight: 20,
                      requires: [hub-aps-office, {any: [hub-nac-1, hub-nac-2]}, hub-cloud-path]}
