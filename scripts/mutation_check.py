@@ -112,16 +112,16 @@ def main() -> int:
     survivors = []
     for filename, original, mutated, meaning in MUTANTS:
         path = SRC / filename
-        source = path.read_text(newline="")  # keep line endings exactly as they are
-        if source.count(original) != 1:
+        source = path.read_bytes()  # bytes: keep line endings exactly as they are
+        if source.count(original.encode()) != 1:
             print(f"SKIP  {filename}: snippet not found exactly once: {original!r}")
             survivors.append(meaning)
             continue
-        path.write_text(source.replace(original, mutated), newline="")
+        path.write_bytes(source.replace(original.encode(), mutated.encode()))
         try:
             killed = not run_tests()
         finally:
-            path.write_text(source, newline="")
+            path.write_bytes(source)
         print(f"{'KILLED' if killed else 'SURVIVED':8}  {filename}: {meaning}")
         if not killed:
             survivors.append(meaning)
