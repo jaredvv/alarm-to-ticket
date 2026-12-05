@@ -1,0 +1,20 @@
+[project]
+name = "alarm-to-ticket"
+version = "0.1.0"
+description = "Serverless pipeline that turns monitoring alerts into deduplicated, routed, auto-closing GitHub issues"
+requires-python = ">=3.12"
+license = "MIT"
+
+[tool.pytest.ini_options]
+pythonpath = ["src", ".", "tests"]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["alarm_to_ticket", "infra", "conftest"]

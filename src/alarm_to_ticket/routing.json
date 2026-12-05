@@ -1,0 +1,8 @@
+{
+  "routes": [
+    { "match": { "team": "network" }, "labels": ["alert", "team:network"], "assignees": [] },
+    { "match": { "team": "observability" }, "labels": ["alert", "team:observability"], "assignees": [] }
+  ],
+  "default": { "labels": ["alert", "needs-triage"], "assignees": [] },
+  "severity_labels": { "critical": "sev1", "major": "sev2", "minor": "sev3" }
+}
