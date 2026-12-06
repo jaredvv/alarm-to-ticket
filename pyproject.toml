@@ -54,7 +54,7 @@ known-first-party = ["alarm_to_ticket", "infra", "conftest"]
 [tool.mutmut]
 # Standard mutation testing alongside scripts/mutation_check.py's hand-picked bugs.
 # test_stack only synthesizes CloudFormation and is slow, so mutmut skips it.
-paths_to_mutate = ["src/alarm_to_ticket/"]
+source_paths = ["src/alarm_to_ticket/"]
 also_copy = ["examples", "infra", "README.md"]
 pytest_add_cli_args = ["--ignore=tests/test_stack.py"]
 # moto fixtures take ~4 s to set up, which mutmut's per-test estimate leaves out; without

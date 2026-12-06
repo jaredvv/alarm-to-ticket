@@ -23,5 +23,5 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - run: pip install -e ".[dev]"
-      - run: mutmut run --max-children 4 > /dev/null
+      - run: mutmut run --max-children 2 > /dev/null  # 4 workers starved the runner (lost communication)
       - run: python scripts/mutmut_gate.py --min-percent 80
