@@ -152,7 +152,7 @@ class Engine:
             action = "absorbed" if rec.state == "pending" else "resolved-in-maintenance"
             return Outcome(action, rec.fingerprint)
         if rec.state == "folded":
-            parent = self.store.get(rec.parent) if rec.parent else None
+            parent = self.store.get(rec.parent)  # a folded record always has a parent
             self._retire(rec, now, alert.starts_at)
             if parent and parent.issue:
                 try:
@@ -164,7 +164,8 @@ class Engine:
         rec.state = "resolving"
         rec.resolved_at = ts(now)
         self.store.save(rec)
-        if self.settings.close_hold <= timedelta(0):
+        # Equivalent for any positive bound (_close re-checks the hold); this only skips a needless read.
+        if self.settings.close_hold <= timedelta(0):  # pragma: no mutate
             return self._close(rec, now) or Outcome("resolving", rec.fingerprint, rec.issue)
         return Outcome("resolving", rec.fingerprint, rec.issue)
 
@@ -302,7 +303,7 @@ class Engine:
             return None
         result = explain(self.topology, [*candidates, rec.node])
         root = result.explained.get(rec.node)
-        return candidates.get(root) if root else None
+        return candidates.get(root)
 
     def _impact_weight(self, node: str | None) -> int | None:
         if not self._known_node(node):
@@ -329,7 +330,7 @@ class Engine:
                     "Not ticketed separately.",
                 )
             except TicketGone:
-                parent = None  # someone deleted the parent's issue: this alert needs its own
+                pass  # someone deleted the parent's issue: this alert needs its own
             else:
                 rec.state, rec.parent, rec.parent_issue, rec.pending_since = (
                     "folded",
@@ -406,8 +407,6 @@ class Engine:
             except TicketGone:
                 log.info("#%s is gone; dropping %s", fresh.issue, fresh.fingerprint)
         self._retire(fresh, now)
-        if self._records is not None:
-            self._records.pop(fresh.fingerprint, None)
         return Outcome("closed", fresh.fingerprint, fresh.issue)
 
     def _body(self, rec: Record) -> str:

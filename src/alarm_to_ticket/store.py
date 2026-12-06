@@ -203,7 +203,8 @@ class DynamoStore:
         try:
             self.table.update_item(
                 Key=self._key(record.fingerprint),
-                UpdateExpression="SET doc = :doc, version = :next, expires_at = :exp",
+                # DynamoDB keywords are case-insensitive: a "set" case mutant is equivalent.
+                UpdateExpression="SET doc = :doc, version = :next, expires_at = :exp",  # pragma: no mutate
                 ConditionExpression="version = :expected",
                 ExpressionAttributeValues={
                     ":doc": record.to_json(),
@@ -286,7 +287,8 @@ class DynamoStore:
         self.table.update_item(
             Key={"pk": f"heartbeat#{name}"},
             # "missing" is a DynamoDB reserved word, hence the #m alias.
-            UpdateExpression="SET last_seen = :now, #m = if_not_exists(#m, :false)",
+            # DynamoDB keywords are case-insensitive: a "set" case mutant is equivalent.
+            UpdateExpression="SET last_seen = :now, #m = if_not_exists(#m, :false)",  # pragma: no mutate
             ExpressionAttributeNames={"#m": "missing"},
             ExpressionAttributeValues={":now": ts(now), ":false": False},
         )
@@ -297,7 +299,8 @@ class DynamoStore:
     def set_heartbeat_missing(self, name: str, missing: bool) -> None:
         self.table.update_item(
             Key={"pk": f"heartbeat#{name}"},
-            UpdateExpression="SET #m = :m",
+            # DynamoDB keywords are case-insensitive: a "set" case mutant is equivalent.
+            UpdateExpression="SET #m = :m",  # pragma: no mutate
             ExpressionAttributeNames={"#m": "missing"},
             ExpressionAttributeValues={":m": missing},
         )

@@ -80,7 +80,12 @@ MUTANTS = [
     ),
     ("store.py", "return bool(self.match)", "return True", "an unscoped window suppresses everything"),
     ("store.py", "<= now < datetime", "<= now <= datetime", "window still active at its end time"),
-    ("maintenance.py", "covered |= impact(topology, nodes).down", "pass", "include_downstream ignored"),
+    (
+        "maintenance.py",
+        "covered = impact(topology, nodes).down",
+        "pass",
+        "include_downstream ignored",
+    ),
     (
         "maintenance.py",
         "if ends - starts > MAX_WINDOW:",
@@ -122,10 +127,10 @@ MUTANTS = [
     ),
     (
         "store.py",
-        'UpdateExpression="SET doc = :doc, version = :next, expires_at = :exp",'
+        'UpdateExpression="SET doc = :doc, version = :next, expires_at = :exp",  # pragma: no mutate'
         + NL
         + '                ConditionExpression="version = :expected",',
-        'UpdateExpression="SET doc = :doc, version = :next, expires_at = :exp",'
+        'UpdateExpression="SET doc = :doc, version = :next, expires_at = :exp",  # pragma: no mutate'
         + NL
         + '                ConditionExpression="version >= :expected",',
         "dynamo store accepts stale writes",

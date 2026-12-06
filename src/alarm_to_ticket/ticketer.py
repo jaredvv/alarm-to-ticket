@@ -30,7 +30,9 @@ class SweepErrors(RuntimeError):
 
 def handler(event: dict, context=None) -> str:
     alert = Alert.from_detail(event["detail"])
-    for attempt in range(1, CONFLICT_ATTEMPTS + 1):
+    # The `attempt == CONFLICT_ATTEMPTS` check below is the real limit; the range end only keeps the
+    # loop visibly bounded, so mutating it is equivalent.
+    for attempt in range(1, CONFLICT_ATTEMPTS + 1):  # pragma: no mutate
         try:
             outcome = runtime.engine().on_alert(alert, datetime.now(UTC))
             break

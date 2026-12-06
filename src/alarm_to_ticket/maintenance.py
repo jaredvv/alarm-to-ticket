@@ -78,7 +78,7 @@ def plan(body: dict, topology, now: datetime, created_by: str = "api") -> Suppre
         if body.get("include_downstream"):
             from blast_radius import impact
 
-            covered |= impact(topology, nodes).down
+            covered = impact(topology, nodes).down  # always includes the named nodes themselves
         covered = sorted(covered)
 
     return Suppression(

@@ -1,7 +1,7 @@
 name: mutmut
 
 # Full mutmut run over src/, on every push (about 4 minutes on a hosted runner).
-# The floor is the recorded baseline (80.7% in CI on 2026-12-06); raise it as survivors are killed.
+# Every mutant must be caught (killed, or a timeout from a mutant that stops terminating).
 on:
   push:
   pull_request:
@@ -30,4 +30,4 @@ jobs:
           mutmut run --max-children 2 > mutmut.log 2>&1
       - if: always()
         run: tail -c 4000 mutmut.log || true
-      - run: python scripts/mutmut_gate.py --min-percent 80
+      - run: python scripts/mutmut_gate.py

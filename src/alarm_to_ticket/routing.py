@@ -39,7 +39,7 @@ class Router:
 
     def severity(self, labels: dict[str, str], impact_weight: int | None = None) -> int:
         """1 is worst. The alert's own severity label, raised by how much depends on the failed node."""
-        sev = self.label_severity.get(labels.get("severity", ""), self.default_severity)
+        sev = self.label_severity.get(labels.get("severity"), self.default_severity)
         if impact_weight is not None:
             for rule in self.impact_rules:
                 if impact_weight >= rule["min_weight"]:
