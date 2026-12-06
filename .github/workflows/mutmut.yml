@@ -23,5 +23,12 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - run: pip install -e ".[dev]"
-      - run: mutmut run --max-children 2 > /dev/null  # 4 workers starved the runner (lost communication)
+      # A mutant that loops while allocating can eat the runner's RAM before its CPU-time
+      # limit fires, and the runner then dies without a log. Cap each process at 3 GB so
+      # such a mutant fails with MemoryError (counted as killed) instead.
+      - run: |
+          ulimit -v 3000000
+          mutmut run --max-children 2 > mutmut.log 2>&1
+      - if: always()
+        run: tail -c 4000 mutmut.log || true
       - run: python scripts/mutmut_gate.py --min-percent 80
