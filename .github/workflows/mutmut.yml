@@ -1,11 +1,10 @@
 name: mutmut
 
-# Full mutmut run over src/. It takes a couple of hours (many tests stand up moto fixtures),
-# so it runs weekly and on demand; scripts/mutation_check.py's hand-picked bugs run on every push.
-# The floor is the recorded baseline (80.4% on 2026-12-05); raise it as survivors are killed.
+# Full mutmut run over src/, on every push (about 4 minutes on a hosted runner).
+# The floor is the recorded baseline (80.7% in CI on 2026-12-06); raise it as survivors are killed.
 on:
-  schedule:
-    - cron: "0 6 * * 1"
+  push:
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -14,7 +13,7 @@ permissions:
 jobs:
   mutmut:
     runs-on: ubuntu-latest
-    timeout-minutes: 340
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
