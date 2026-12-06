@@ -240,7 +240,7 @@ class Engine:
 
     def _topo_rank(self, rec: Record) -> tuple[int, str]:
         """Sort key: topology order (parents first); alerts without a known node last."""
-        return (self._positions.get(rec.node, 1 << 30), rec.fingerprint)
+        return (self._positions.get(rec.node, len(self._positions)), rec.fingerprint)  # pragma: no mutate
 
     def _active(self) -> list[Record]:
         return list(self._records.values()) if self._records is not None else self.store.active()
@@ -276,7 +276,7 @@ class Engine:
 
     def _orphaned(self, rec: Record) -> bool:
         """A folded record whose parent's ticket is no longer the one it was folded into."""
-        parent = self._records.get(rec.parent) if self._records is not None else self.store.get(rec.parent)
+        parent = self._records.get(rec.parent)  # only called from sweep(), which fills _records
         return parent is None or parent.issue is None or parent.issue != rec.parent_issue
 
     def _known_node(self, node: str | None) -> bool:

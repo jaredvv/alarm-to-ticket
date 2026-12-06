@@ -35,11 +35,13 @@ class GitHubIssues:
             url,
             method=method,
             data=json.dumps(body).encode(),
+            # urllib normalizes header-name case, so mutmut's case-flip mutants here are equivalent;
+            # tests/test_github.py pins the exact values instead.
             headers={
-                "Authorization": f"Bearer {self._token()}",
-                "Accept": "application/vnd.github+json",
-                "X-GitHub-Api-Version": "2022-11-28",
-                "User-Agent": "alarm-to-ticket",
+                "Authorization": f"Bearer {self._token()}",  # pragma: no mutate
+                "Accept": "application/vnd.github+json",  # pragma: no mutate
+                "X-GitHub-Api-Version": "2022-11-28",  # pragma: no mutate
+                "User-Agent": "alarm-to-ticket",  # pragma: no mutate
             },
         )
         try:

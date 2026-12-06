@@ -203,7 +203,8 @@ def test_children_arriving_first_wait_for_pending_parent(make):
     e.on_alert(alert("vpn", name="PathDown"), at(5))
     e.on_alert(alert("fw"), at(60))  # root cause arrives last
     outcomes = e.sweep(at(120))
-    assert [o.action for o in outcomes] == ["deferred"]  # aps waits; vpn and fw are still in their hold
+    # aps waits on the root cause; vpn and fw are still in their hold
+    assert [(o.action, o.fingerprint, o.detail) for o in outcomes] == [("deferred", "ApDown-aps", "for fw")]
     assert e.tickets.issues == {}
 
     outcomes = e.sweep(at(180))
@@ -592,3 +593,23 @@ def test_child_moves_to_parent_ticket_reopened_between_sweeps(make):
     assert e.on_alert(alert("fw"), at(610)).issue == 2
     assert [o.action for o in e.sweep(at(660))] == ["folded"]
     assert "Also down: `ApDown` on `aps`" in e.tickets.issues[2]["comments"][0]
+
+
+def test_records_changed_since_the_scan_are_left_alone(make):
+    """Another invocation got there first: between the sweep's scan and activation one
+    record was deleted and another moved on. Neither may be opened again."""
+    from dataclasses import replace
+
+    e = make()
+    e.on_alert(alert("lone"), at(0))
+    e.on_alert(alert("lan", name="LanDown"), at(0))
+    scanned, real_get = e.store.active(), e.store.get
+    e.store.active = lambda: scanned
+
+    def racing_get(fp):
+        r = real_get(fp)
+        return None if fp == "DeviceDown-lone" else replace(r, state="open")
+
+    e.store.get = racing_get
+    assert e.sweep(at(120)) == []
+    assert e.tickets.issues == {}

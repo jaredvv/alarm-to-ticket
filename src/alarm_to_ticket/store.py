@@ -105,13 +105,9 @@ def ts(dt: datetime) -> str:
 
 
 def parse_ts(value: str) -> datetime:
-    """ISO 8601 as Alertmanager sends it: 'Z' suffix, up to nanosecond fractions."""
-    value = value.strip().replace("Z", "+00:00")
-    if "." in value:
-        head, rest = value.split(".", 1)
-        digits = len(rest) - len(rest.lstrip("0123456789"))
-        value = f"{head}.{rest[:digits][:6].ljust(6, '0')}{rest[digits:]}"
-    return datetime.fromisoformat(value)
+    """ISO 8601 as Alertmanager sends it. Python 3.11+ reads the 'Z' suffix and
+    nanosecond fractions (truncated to microseconds) natively."""
+    return datetime.fromisoformat(value.strip())
 
 
 # --------------------------------------------------------------------- memory

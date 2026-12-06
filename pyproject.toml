@@ -1,12 +1,44 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [project]
 name = "alarm-to-ticket"
 version = "0.1.0"
 description = "Serverless pipeline that turns monitoring alerts into deduplicated, routed, auto-closing GitHub issues"
+readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
+# Runtime dependencies. requirements-lambda.txt pins the same set for the Lambda bundle
+# (boto3 is left out there because the Lambda runtime provides it).
+dependencies = [
+    "boto3>=1.35",
+    "PyYAML>=6",
+    "blast-radius @ git+https://github.com/jaredvv/blast-radius@81766adf9bdb1ae21dac41e33fe92d880377fac7",
+]
+
+[project.optional-dependencies]
+dev = [
+    "aws-cdk-lib>=2.160.0,<3",
+    "constructs>=10.0.0,<11",
+    "moto[dynamodb,events,secretsmanager]>=5",
+    "pytest>=8",
+    "ruff>=0.6",
+    "mutmut>=3.3",
+]
+
+[project.scripts]
+alarm-replay = "alarm_to_ticket.replay:main"
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/alarm_to_ticket"]
 
 [tool.pytest.ini_options]
-pythonpath = ["src", ".", "tests"]
+# The package itself is installed (pip install -e ".[dev]"); "." and "tests" are for infra/ and conftest.
+pythonpath = [".", "tests"]
 testpaths = ["tests"]
 
 [tool.ruff]
@@ -18,3 +50,13 @@ select = ["E", "F", "I", "UP", "B"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["alarm_to_ticket", "infra", "conftest"]
+
+[tool.mutmut]
+# Standard mutation testing alongside scripts/mutation_check.py's hand-picked bugs.
+# test_stack only synthesizes CloudFormation and is slow, so mutmut skips it.
+paths_to_mutate = ["src/alarm_to_ticket/"]
+also_copy = ["examples", "infra", "README.md"]
+pytest_add_cli_args = ["--ignore=tests/test_stack.py"]
+# moto fixtures take ~4 s to set up, which mutmut's per-test estimate leaves out; without
+# this slack, mutants covered by those tests "time out" instead of being properly judged.
+timeout_constant = 60

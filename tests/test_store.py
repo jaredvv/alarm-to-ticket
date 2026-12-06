@@ -35,7 +35,7 @@ def test_save_is_versioned(store):
     store.save(first)
     assert first.version == 2
     second.state = "suppressed"
-    with pytest.raises(Conflict):
+    with pytest.raises(Conflict, match="^a$"):
         store.save(second)  # stale read
     assert store.get("a").state == "open"
 
@@ -44,7 +44,7 @@ def test_save_of_deleted_record_conflicts(store):
     store.create(rec())
     r = store.get("a")
     store.delete(store.get("a"))
-    with pytest.raises(Conflict):
+    with pytest.raises(Conflict, match="^a$"):
         store.save(r)
 
 
@@ -54,12 +54,12 @@ def test_delete_is_versioned(store):
     fresh = store.get("a")
     fresh.state = "open"
     store.save(fresh)
-    with pytest.raises(Conflict):
+    with pytest.raises(Conflict, match="^a$"):
         store.delete(stale)  # someone changed it since we read it
     assert store.get("a").state == "open"
     store.delete(fresh)
     assert store.get("a") is None
-    with pytest.raises(Conflict):
+    with pytest.raises(Conflict, match="^a$"):
         store.delete(fresh)  # already gone
 
 
@@ -131,3 +131,12 @@ def test_parse_ts_handles_alertmanager_formats():
 
     assert parse_ts("2026-12-05T10:00:00.123456789Z") == datetime(2026, 12, 5, 10, 0, 0, 123456, tzinfo=UTC)
     assert parse_ts("2026-12-05T10:00:00Z") == parse_ts("2026-12-05T10:00:00+00:00")
+
+
+def test_saved_labels_are_a_copy(store):
+    store.create(rec())
+    r = store.get("a")
+    r.state = "open"
+    store.save(r)
+    r.labels["node"] = "changed after save"
+    assert store.get("a").labels == {"node": "fw"}

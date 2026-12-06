@@ -122,8 +122,9 @@ def run(events: list[Event], engine: Engine, use_maintenance: bool = True) -> Ru
 def compare(events: list[Event], topology=None, settings: Settings | None = None) -> tuple[Run, Run]:
     router = Router.from_file()
     baseline = Engine(MemoryStore(), RecordingTickets(), router, None, Settings(timedelta(0), timedelta(0)))
-    upgraded = Engine(MemoryStore(), RecordingTickets(), router, topology, settings or Settings())
-    return run(events, baseline, use_maintenance=False), run(events, upgraded)
+    # `or Settings()` and `False` have equivalent mutants (Engine defaults to Settings(); None is falsy).
+    upgraded = Engine(MemoryStore(), RecordingTickets(), router, topology, settings or Settings())  # pragma: no mutate
+    return run(events, baseline, use_maintenance=False), run(events, upgraded)  # pragma: no mutate
 
 
 def report(events: list[Event], base: Run, new: Run) -> str:
