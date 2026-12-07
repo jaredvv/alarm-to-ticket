@@ -164,6 +164,30 @@ MUTANTS = [
         "pass",
         "resolve that arrives first is forgotten",
     ),
+    (
+        "engine.py",
+        "rec.occurrences += 1" + NL + "        self._track_episode(rec, alert.starts_at)" + NL,
+        "rec.occurrences += 1" + NL,
+        "a re-fire's ticket closes with the first episode's tombstone, so its late firing opens a new one",
+    ),
+    (
+        "engine.py",
+        "if self._before(alert.starts_at, rec.starts_at):",
+        "if False:",
+        "a resolve redelivered from an earlier episode closes the current one",
+    ),
+    (
+        "store.py",
+        "if old is None or start_micros(old) <= new:",
+        "if True:",
+        "memory store tombstone moves back to an earlier episode",
+    ),
+    (
+        "store.py",
+        'ConditionExpression="attribute_not_exists(starts_us) or starts_us <= :us",',
+        'ConditionExpression="attribute_not_exists(starts_us) or :us = :us",',
+        "dynamo store tombstone moves back to an earlier episode",
+    ),
     # failure isolation and liveness
     (
         "engine.py",
@@ -179,9 +203,15 @@ MUTANTS = [
     ),
     (
         "engine.py",
-        "if budget is not None and self.clock() - started >= budget.total_seconds():",
-        "if False:",
+        "return self.clock() - self._started >= budget.total_seconds()",
+        "return False",
         "sweep ignores its time budget",
+    ),
+    (
+        "engine.py",
+        "                if self._out_of_time():" + NL + "                    # Linking",
+        "                if False:" + NL + "                    # Linking",
+        "linking a root cause to many tickets runs the sweep past its timeout",
     ),
     (
         "store.py",
@@ -204,6 +234,12 @@ MUTANTS = [
         + "    publish([alert for _, _, alert in changes])"
         + NL,
         "failed heartbeat publish is forgotten",
+    ),
+    (
+        "ingest.py",
+        ' and a.status == "firing"]',
+        "]",
+        "a resolved Watchdog counts as a heartbeat",
     ),
     (
         "ingest.py",

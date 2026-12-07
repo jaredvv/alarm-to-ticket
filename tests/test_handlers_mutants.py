@@ -80,6 +80,38 @@ def test_ingest_responses_are_exact(cloud, table, caplog):
     assert "received 3 alerts: 2 forwarded, 1 heartbeats" in root_messages(caplog)
 
 
+def test_undecodable_bodies_are_a_400(cloud):
+    auth = {"Authorization": f"Bearer {WEBHOOK_TOKEN}"}
+    bad = {"statusCode": 400, "headers": JSON, "body": '{"error": "body is not valid base64-encoded UTF-8"}'}
+    assert ingest.handler({"headers": auth, "isBase64Encoded": True, "body": "e30"}) == bad  # bad padding
+    not_utf8 = base64.b64encode(b"\xff\xfe{}").decode()
+    assert ingest.handler({"headers": auth, "isBase64Encoded": True, "body": not_utf8}) == bad
+    # Without the flag the same text is taken literally (and isn't JSON).
+    assert ingest.handler({"headers": auth, "body": "e30="})["statusCode"] == 400
+    assert ingest.handler({"headers": auth, "isBase64Encoded": True, "body": "e30="}) == {
+        "statusCode": 400,
+        "headers": JSON,
+        "body": json.dumps({"error": "expected an Alertmanager webhook body with an 'alerts' list"}),
+    }
+    assert cloud == []
+
+
+def test_malformed_alerts_are_a_400(cloud):
+    for raw in (["x"], [{"status": "firing", "labels": ["alertname"]}]):
+        resp = ingest.handler(request({"alerts": raw}))
+        assert resp["statusCode"] == 400 and "must be objects" in json.loads(resp["body"])["error"]
+    assert cloud == []
+
+
+def test_resolved_watchdog_is_not_a_heartbeat(cloud, table, caplog):
+    caplog.set_level(logging.INFO)
+    payload = alertmanager_payload(am_alert("Watchdog", status="resolved", env="lab"), am_alert(fingerprint="a"))
+    assert json.loads(ingest.handler(request(payload))["body"]) == {"forwarded": 1, "heartbeats": 0}
+    assert [e["fingerprint"] for e in cloud] == ["a"]  # still not forwarded as an alert
+    assert DynamoStore(table).heartbeats() == []
+    assert "received 2 alerts: 1 forwarded, 0 heartbeats" in root_messages(caplog)
+
+
 # --- ticketer -----------------------------------------------------------------------------------------
 
 

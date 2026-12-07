@@ -86,18 +86,19 @@ stateDiagram-v2
 - **No lost updates.** Every write *and delete* is conditional on the version that was read. Two Lambdas racing on one alert can't overwrite each other: the loser gets `Conflict` and retries against fresh state (a few times in-process, then via Lambda's retries).
 - **No duplicate after opening.** When the sweeper opens a ticket while the ticketer is handling a repeat notification for the same alert, the ticket already exists, so the sweeper re-applies its change onto the fresh record instead of giving up. If the alert resolved in that instant, the new ticket is closed with a note.
 - **No lost re-fires.** Closing is claimed first (`closing`), then GitHub is called, then the record is deleted. A re-fire that lands before the claim keeps the ticket open; one that lands during the close waits and then starts a new episode.
-- **Out-of-order events.** When an alert's record is deleted, a tombstone remembers when that episode started (for a day). A firing for the same episode that arrives late (a retry, or after its own resolve) is ignored instead of opening a ticket that would never close.
+- **Out-of-order events.** A record follows the latest episode (Alertmanager's `startsAt`) it has seen: a re-fire moves it on, and a resolve redelivered from an earlier episode is ignored instead of closing the one still firing. When the record is deleted, a tombstone remembers when its last episode started (for a day), and never moves back to an earlier one. A firing for that episode that arrives late (a retry, or after its own resolve) is ignored instead of opening a ticket that would never close.
 - **One bad ticket can't stop the rest.** The sweeper handles each record on its own. A failure (a GitHub outage, an issue someone deleted) is reported and retried next sweep while everything else carries on; the invocation then fails so the error alarm fires. An issue that was deleted (HTTP 404/410) is treated as gone, not retried forever.
 - **Failed alerts are never silently dropped.** EventBridge invokes Lambda asynchronously: its own retry policy only covers *delivering* the event. A function error is retried twice by Lambda and then sent to the dead-letter queue, which is alarmed.
-- **Sweeper liveness and time budget.** The sweeper runs one at a time, stops starting new work after 45 s (it has 120 s), and leaves the rest for the next minute, so it is never killed between opening a ticket and recording it. An alarm fires if it stops running: a dead sweeper freezes every hold timer.
+- **Sweeper liveness and time budget.** The sweeper runs one at a time, stops starting new work after 45 s (it has 120 s), and leaves the rest for the next minute, so it is never killed between opening a ticket and recording it. The "Likely caused by" links a new root-cause ticket posts are checked against the same budget: once it is spent, the remaining links are skipped and logged (they are best effort), rather than one root with many symptoms running the sweep into its timeout. An alarm fires if the sweeper stops running: a dead sweeper freezes every hold timer.
 - **Dead man's switch survives its own outage.** The heartbeat check publishes the "monitoring is down" alert *before* recording that it did, so a failed publish is retried instead of forgotten.
-- **Records don't expire under an open ticket.** The safety-net expiry is pushed forward on every write, so an alert that stays down for months keeps its one ticket.
+- **Records don't expire under an open ticket.** The safety-net expiry is 30 days after the alert was last seen firing, and Alertmanager re-sends a firing alert every `repeat_interval`, so an alert that stays down for months keeps its one ticket. Only a record nothing has fired for in 30 days expires.
+- **Comments are at-least-once.** A comment is posted before the state change it belongs to is saved, so if the save fails (or the function dies in between) the whole step is retried: never a lost update, at worst a repeated comment. When the sweeper opens or folds an alert, the common case (a repeat notification winning the race to save) is re-applied onto fresh state instead, so nothing is repeated.
 
 ## Maintenance API
 
 ```bash
 # Preview: what would a 45-minute window on br1-core and everything behind it cover?
-curl -s -X POST "$API/suppressions" -H "Authorization: Bearer $OPERATOR_TOKEN" -d '{
+curl -s -X POST "$API/suppressions" -H "Authorization: Bearer $OPERATOR_TOKEN"   -H 'Content-Type: application/json' -d '{
   "reason": "branch core switch firmware upgrade",
   "nodes": ["br1-core"], "include_downstream": true,
   "duration_minutes": 45, "dry_run": true }'
@@ -111,19 +112,19 @@ curl -s -X DELETE "$API/suppressions/<id>" -H "Authorization: Bearer $OPERATOR_T
 
 The maintenance API has **its own tokens** (the `OperatorSecretArn` output), separate from the Alertmanager webhook token, so the credential sitting in the Alertmanager config can't silence alerts. Add `"operators": {"alice": "<token>", ...}` to that secret to give each person their own; every window records `created_by` from the token used, never from the request.
 
-Requests are validated, and bad input is a 400, never a 500: a reason is required, timestamps need a timezone, windows are capped at 7 days, node names must exist in the topology, and a window must be scoped by labels or nodes (it can't cover everything).
+Requests are validated, and bad input is a 400, never a 500: a reason is required, timestamps must be ISO 8601 strings with a timezone, `duration_minutes` must be a whole number, windows are capped at 7 days, node names must exist in the topology, and a window must be scoped by labels or nodes (it can't cover everything).
 
 ## Tests
 
-122 tests with `pytest` and [moto](https://github.com/getmoto/moto), no AWS account needed:
+303 tests with `pytest` and [moto](https://github.com/getmoto/moto), no AWS account needed:
 
-- **engine** (46): holds, absorb, dedupe, close hold to the second, flapping, every folding order, unrelated nodes, alerts without a node, child promotion when the parent closes or re-fires, linking, the severity matrix, maintenance scopes and expiry, out-of-order and retried events, deleted issues, GitHub failures mid-sweep, the sweep time budget, and the concurrency interleavings below
-- **store**: the in-memory and DynamoDB stores run the *same* tests (create exclusivity, stale-write and stale-delete rejection, tombstones, suppressions) so the replay results carry over to production
-- **maintenance**: validation (bad input is a 400), dry-run, create/list/delete, separate operator tokens, `created_by` from the token
-- **replay**: the exact numbers above
-- ingest, heartbeat (including a failed publish), GitHub client, Lambda entry points, and the CDK stack (five arm64 functions, exact API routes, function errors reaching the DLQ, sweeper single-flight, budget and liveness alarm, each secret readable only by the functions that need it)
+- **engine** (103): holds, absorb, dedupe, close hold to the second, flapping, every folding order, unrelated nodes, alerts without a node, child promotion when the parent closes or re-fires, linking, the severity matrix, maintenance scopes and expiry, out-of-order, retried and redelivered events across episodes, deleted issues, GitHub failures mid-sweep, the sweep time budget, and the concurrency interleavings below
+- **store** (58): the in-memory and DynamoDB stores run the *same* tests (create exclusivity, stale-write and stale-delete rejection, tombstones that never move back, suppressions) so the replay results carry over to production
+- **maintenance** (56): validation (bad input is a 400), dry-run, create/list/delete, separate operator tokens, `created_by` from the token
+- **replay** (15): the exact numbers above
+- alert parsing, routing, ingest (bad bodies are a 400; only a firing Watchdog is a heartbeat), heartbeat (including a failed publish), GitHub client, Lambda entry points, and the CDK stack (five arm64 functions, exact API routes, function errors reaching the DLQ, sweeper single-flight, budget and liveness alarm, each secret readable only by the functions that need it)
 
-**Mutation testing.** `python scripts/mutation_check.py` plants 32 deliberate bugs one at a time (hold timers off by one, folding order ignored, stale writes or deletes accepted, a late firing reopening a resolved alert, one bad record stopping the sweep, the maintenance API accepting the webhook token, ...) and checks that the tests catch each one. All 32 are caught; CI runs it on every push. A full [mutmut](https://github.com/boxed/mutmut) run over `src/` on every push goes further: it generates about 2,300 mutants and the `mutmut` workflow fails if any survives. The first honest run caught 80%; closing the gaps took 108 new tests (exact responses, log lines, DynamoDB items, retry and boundary behaviour) plus a handful of behaviour-preserving simplifications, and the few genuinely equivalent mutants (e.g. DynamoDB's case-insensitive `SET`) are marked `# pragma: no mutate` with the reason.
+**Mutation testing.** `python scripts/mutation_check.py` plants 38 deliberate bugs one at a time (hold timers off by one, folding order ignored, stale writes or deletes accepted, a late firing reopening a resolved alert, an old episode's resolve closing a new one, one bad record stopping the sweep, the maintenance API accepting the webhook token, ...) and checks that the tests catch each one. All 38 are caught; CI runs it on every push. A full [mutmut](https://github.com/boxed/mutmut) run over `src/` on every push goes further: it generates about 2,500 mutants and the `mutmut` workflow fails if any survives. The first honest run caught 80%; closing the gaps took 108 new tests (exact responses, log lines, DynamoDB items, retry and boundary behaviour) plus a handful of behaviour-preserving simplifications, and the few genuinely equivalent mutants (e.g. DynamoDB's case-insensitive `SET`) are marked `# pragma: no mutate` with the reason.
 
 **What testing missed, and review found.** The first version of this engine passed its tests and an 18-mutant check. An independent review then found real bugs, most of them reproduced against the code: function errors were not reaching the DLQ (EventBridge's retry policy only covers delivery to Lambda); one deleted issue could stop the sweeper for every alert; a close could delete a record that had just re-fired; a stale read could orphan a new ticket; alerts open for 30 days expired under their ticket; a late, out-of-order firing could open a ticket that never closed; and the maintenance API shared the webhook token. Each now has a test that reproduces it, and a mutant that removes the fix. Earlier, the replay caught two ordering bugs before any test did: children activated before their still-pending root cause, and the backlog after a maintenance window activated in fingerprint order instead of topology order.
 
@@ -154,7 +155,19 @@ receivers:
             credentials: <webhook_token from the secret>
 ```
 
-3. Add a `Watchdog` alert (`expr: vector(1)`) to Prometheus to turn on the dead man's switch.
+3. Add a `Watchdog` alert (`expr: vector(1)`) to Prometheus to turn on the dead man's switch, and give it its own route. Alertmanager only re-sends an unchanged firing alert every `repeat_interval`, which defaults to **4h**; the heartbeat check raises "monitoring is down" after 10 minutes of silence (`MAX_SILENCE_MINUTES`), so without this route it would fire all day:
+
+```yaml
+route:
+  receiver: tickets
+  routes:
+    - matchers: ['alertname = "Watchdog"']
+      receiver: tickets
+      group_wait: 0s
+      group_interval: 1m
+      repeat_interval: 1m   # well under MAX_SILENCE_MINUTES
+```
+
 4. Read the maintenance API token from the secret named in the `OperatorSecretArn` output (`token`).
 
 Before turning the engine on against real alerts, replay a day of your own alert history through it (same JSONL format as [examples/storm.jsonl](examples/storm.jsonl)) and compare against the baseline.

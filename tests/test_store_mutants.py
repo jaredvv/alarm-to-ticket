@@ -61,6 +61,29 @@ class PagedTable:
         return page
 
 
+@pytest.mark.parametrize(
+    ("first", "then", "kept"),
+    [
+        ("2026-12-05T10:00:00Z", "2026-12-05T09:00:00Z", "2026-12-05T10:00:00Z"),  # never back
+        ("2026-12-05T09:00:00Z", "2026-12-05T10:00:00Z", "2026-12-05T10:00:00Z"),  # forward
+        ("2026-12-05T10:00:00.000002Z", "2026-12-05T10:00:00.000001Z", "2026-12-05T10:00:00.000002Z"),
+        ("2026-12-05T10:00:00.000001Z", "2026-12-05T10:00:00.000002Z", "2026-12-05T10:00:00.000002Z"),
+        ("2026-12-05T11:00:00+01:00", "2026-12-05T10:00:00.5Z", "2026-12-05T10:00:00.5Z"),  # by instant, not text
+        ("2026-12-05T10:00:00Z", "2026-12-05T10:00:00+00:00", "2026-12-05T10:00:00+00:00"),  # same instant
+        ("2026-12-05T10:00:00Z", "yesterday", "2026-12-05T10:00:00Z"),  # unparseable is never written
+    ],
+)
+def test_tombstones_only_move_forward(store, first, then, kept):
+    store.put_tombstone("a", first, T0)
+    store.put_tombstone("a", then, T0)
+    assert store.tombstone("a") == kept
+
+
+def test_unparseable_tombstone_is_not_written(store):
+    store.put_tombstone("a", "yesterday", T0)
+    assert store.tombstone("a") is None
+
+
 def test_create_sets_version_one_on_the_callers_record(store):
     r = rec()
     assert store.create(r) is True
@@ -103,12 +126,39 @@ def test_dynamo_create_writes_exact_item(table):
 
 
 def test_dynamo_tombstone_item_expires_a_day_after_now(table):
-    DynamoStore(table).put_tombstone("a", "2026-12-05T09:00:00Z", T0)
+    DynamoStore(table).put_tombstone("a", "2026-12-05T09:00:00.000250Z", T0)
     assert table.get_item(Key={"pk": "tombstone#a"})["Item"] == {
         "pk": "tombstone#a",
-        "starts_at": "2026-12-05T09:00:00Z",
+        "starts_at": "2026-12-05T09:00:00.000250Z",
+        "starts_us": epoch(datetime(2026, 12, 5, 9, 0, tzinfo=UTC)) * 1_000_000 + 250,
         "expires_at": epoch(T0 + timedelta(days=1)),
     }
+
+
+def test_dynamo_tombstone_rewrite_of_the_same_episode_extends_its_expiry(table):
+    store = DynamoStore(table)
+    store.put_tombstone("a", "2026-12-05T09:00:00Z", T0)
+    store.put_tombstone("a", "2026-12-05T09:00:00+00:00", T0 + timedelta(hours=5))
+    item = table.get_item(Key={"pk": "tombstone#a"})["Item"]
+    assert (item["starts_at"], item["expires_at"]) == ("2026-12-05T09:00:00+00:00", epoch(T0 + timedelta(hours=29)))
+
+
+def test_dynamo_tombstone_from_before_ordering_is_replaced(table):
+    """Tombstones written before starts_us existed must not block newer ones."""
+    table.put_item(Item={"pk": "tombstone#a", "starts_at": "2026-12-05T11:00:00Z", "expires_at": 1})
+    DynamoStore(table).put_tombstone("a", "2026-12-05T09:00:00Z", T0)
+    assert DynamoStore(table).tombstone("a") == "2026-12-05T09:00:00Z"
+
+
+def test_dynamo_tombstone_errors_other_than_the_condition_propagate():
+    from botocore.exceptions import ClientError
+
+    class Throttled:
+        def put_item(self, **kwargs):
+            raise ClientError({"Error": {"Code": "ProvisionedThroughputExceededException"}}, "PutItem")
+
+    with pytest.raises(ClientError):
+        DynamoStore(Throttled()).put_tombstone("a", "2026-12-05T09:00:00Z", T0)
 
 
 def test_dynamo_suppression_item_expires_a_week_after_it_ends(table):

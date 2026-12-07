@@ -466,3 +466,197 @@ def test_a_sweep_reads_the_table_once(make):
     e.store.scans.update(active=0, suppressions=0)
     assert sorted(o.action for o in e.sweep(at(120))) == ["folded", "folded", "opened", "opened"]
     assert e.store.scans == {"active": 1, "suppressions": 1}
+
+
+# ------------------------------------------------------------- episodes
+
+EARLIER, LATER = "2026-12-05T09:00:00Z", "2026-12-05T09:30:00Z"
+
+
+def test_a_resolve_from_an_earlier_episode_is_stale_and_changes_nothing(make):
+    e = make()
+    e.on_alert(alert(starts_at=LATER), at(0))
+    assert e.on_alert(alert(status="resolved", starts_at=EARLIER), at(10)) == Outcome(
+        "stale", "DeviceDown-lone", None, "resolve for an earlier episode"
+    )
+    e.sweep(at(120))
+    assert e.on_alert(alert(status="resolved", starts_at=EARLIER), at(130)) == Outcome(
+        "stale", "DeviceDown-lone", 1, "resolve for an earlier episode"
+    )
+    rec = e.store.get("DeviceDown-lone")
+    assert (rec.state, rec.starts_at, rec.version) == ("open", LATER, 2)
+    assert e.store.tombstones == {}
+
+
+@pytest.mark.parametrize(
+    ("firing", "resolve"),
+    [
+        (LATER, LATER),  # same episode
+        (LATER, None),  # a resolve without a start time is never stale
+        (None, EARLIER),  # nor is one for a record without a start time
+        (LATER, "yesterday"),  # nor an unparseable one
+        ("yesterday", EARLIER),
+    ],
+)
+def test_resolves_that_are_not_from_an_earlier_episode_are_applied(make, firing, resolve):
+    e = make()
+    e.on_alert(alert(starts_at=firing), at(0))
+    assert e.on_alert(alert(status="resolved", starts_at=resolve), at(10)).action == "absorbed"
+
+
+@pytest.mark.parametrize(
+    ("first", "then", "kept"),
+    [
+        (EARLIER, LATER, LATER),  # a re-fire moves the record on to the new episode
+        (LATER, EARLIER, LATER),  # a late firing from an earlier episode doesn't move it back
+        (LATER, None, LATER),
+        (None, LATER, LATER),  # a record that had no start time takes the first one it sees
+        (None, None, None),
+        (LATER, "yesterday", LATER),
+        ("yesterday", LATER, "yesterday"),  # nothing to compare against: keep what we have
+    ],
+)
+def test_firings_track_the_latest_episode(make, first, then, kept):
+    e = make()
+    e.on_alert(alert(starts_at=first), at(0))
+    assert e.on_alert(alert(starts_at=then), at(10)).action == "deduplicated"
+    assert e.store.get("DeviceDown-lone").starts_at == kept
+
+
+def test_a_refire_starts_the_episode_its_ticket_closes_with(make):
+    e = make()
+    e.on_alert(alert(starts_at=EARLIER), at(0))
+    e.sweep(at(120))
+    e.on_alert(alert(status="resolved", starts_at=EARLIER), at(200))
+    assert e.on_alert(alert(starts_at=LATER), at(210)).action == "refired"
+    assert e.store.get("DeviceDown-lone").starts_at == LATER
+    e.on_alert(alert(status="resolved"), at(220))
+    e.sweep(at(520))
+    assert e.store.tombstones == {"DeviceDown-lone": LATER}
+
+
+def test_a_resolve_whose_firing_never_arrived_moves_the_record_on(make):
+    e = make()
+    e.on_alert(alert(starts_at=EARLIER), at(0))
+    e.sweep(at(120))
+    # Episode 1's resolve and episode 2's firing were both lost; episode 2's resolve arrives.
+    assert e.on_alert(alert(status="resolved", starts_at=LATER), at(200)).action == "resolving"
+    assert e.store.get("DeviceDown-lone").starts_at == LATER
+    e.sweep(at(500))
+    assert e.store.tombstones == {"DeviceDown-lone": LATER}
+    assert e.on_alert(alert(starts_at=LATER), at(510)).action == "stale"
+
+
+def test_an_unparseable_firing_is_not_stale_against_a_real_tombstone(make):
+    e = make()
+    e.on_alert(alert(status="resolved", starts_at=LATER), at(0))
+    assert e.on_alert(alert(starts_at="yesterday"), at(5)).action == "pending"
+
+
+# ------------------------------------------------------------- folding races
+
+
+def test_a_fold_that_conflicts_is_reapplied_exactly(make):
+    e = make()
+    e.on_alert(alert("fw"), at(0))
+    e.sweep(at(120))
+    e.on_alert(alert("aps", name="ApDown"), at(130))
+    failing_saves(e, "ApDown-aps", 2)
+    assert e.sweep(at(250)) == [Outcome("folded", "ApDown-aps", 1, "into fw")]
+    rec = e.store.get("ApDown-aps")
+    assert (rec.state, rec.parent, rec.parent_issue, rec.pending_since, rec.issue) == (
+        "folded",
+        "DeviceDown-fw",
+        1,
+        None,
+        None,
+    )
+    assert e.tickets.issues[1]["comments"] == [
+        "Also down: `ApDown` on `aps` (explained by `fw`). Not ticketed separately."
+    ]
+
+
+def test_a_child_resolved_while_being_folded_is_reported_recovered(make):
+    e = make()
+    e.on_alert(alert("fw"), at(0))
+    e.sweep(at(120))
+    e.on_alert(alert("aps", name="ApDown"), at(130))
+    real_save, pending = e.store.save, [lambda: twin_of(e).on_alert(alert("aps", "resolved", "ApDown"), at(249))]
+
+    def save(rec):
+        if pending:
+            pending.pop()()
+        real_save(rec)
+
+    e.store.save = save
+    assert e.sweep(at(250)) == [Outcome("absorbed", "ApDown-aps", 1, "resolved while it was being folded")]
+    assert e.tickets.issues[1]["comments"] == [
+        "Also down: `ApDown` on `aps` (explained by `fw`). Not ticketed separately.",
+        "Recovered: `ApDown` on `aps` at 2026-12-05T10:04:10+00:00.",
+    ]
+    assert [r.fingerprint for r in e.store.active()] == ["DeviceDown-fw"]
+
+
+def test_a_fold_that_keeps_conflicting_is_retried_by_the_next_sweep(make):
+    e = make()
+    e.on_alert(alert("fw"), at(0))
+    e.sweep(at(120))
+    e.on_alert(alert("aps", name="ApDown"), at(130))
+    failing_saves(e, "ApDown-aps", 3)
+    assert e.sweep(at(250)) == []
+    assert e.store.get("ApDown-aps").state == "pending"
+    assert [o.action for o in e.sweep(at(310))] == ["folded"]  # at-least-once: the comment is repeated
+    assert len(e.tickets.issues[1]["comments"]) == 2
+
+
+# ------------------------------------------------------------- linking budget
+
+
+def two_tickets_then_their_root(e):
+    """aps (#1) and lan (#2) have tickets; core, upstream of both, is pending."""
+    e.on_alert(alert("aps", name="ApDown"), at(0))
+    e.sweep(at(120))
+    e.on_alert(alert("lan"), at(130))
+    e.sweep(at(250))
+    e.on_alert(alert("core"), at(260))
+
+
+def test_links_are_posted_until_the_budget_runs_out(make, caplog):
+    e = make(sweep_budget=timedelta(seconds=10))
+    two_tickets_then_their_root(e)
+    ticks = iter([0, 0, 9, 10])  # sweep start, before the step, before each link
+    e.clock = lambda: next(ticks)
+    assert e.sweep(at(380)) == [Outcome("opened", "DeviceDown-core", 3, "sev1")]
+    assert e.tickets.issues[1]["comments"] == ["Likely caused by #3 (`core` is upstream)."]
+    assert e.tickets.issues[2]["comments"] == []
+    assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING] == [
+        "sweep out of time: not linking #2 or later tickets to #3"
+    ]
+
+
+def test_the_budget_ends_with_its_sweep(make):
+    e = make(sweep_budget=timedelta(seconds=10))
+    two_tickets_then_their_root(e)
+    ticks = iter([0, 10])
+    e.clock = lambda: next(ticks)
+    assert [o.action for o in e.sweep(at(380))] == ["out-of-time"]
+    # Long after that sweep, the root opens without a hold: outside a sweep there is no budget.
+    e.clock = lambda: 1e9
+    e.settings = Settings(timedelta(0), CLOSE, sweep_budget=timedelta(seconds=10))
+    e.store.delete(e.store.get("DeviceDown-core"))
+    assert e.on_alert(alert("core"), at(390)).action == "opened"
+    assert e.tickets.issues[2]["comments"] == ["Likely caused by #3 (`core` is upstream)."]
+
+
+def test_opening_clears_the_hold_and_any_old_parent(make):
+    e = make()
+    e.on_alert(alert("lone"), at(0))
+    e.on_alert(alert("fw"), at(0))
+    e.on_alert(alert("aps", name="ApDown"), at(0))
+    e.sweep(at(120))  # lone #1, fw #2, aps folded into #2
+    e.on_alert(alert("fw", status="resolved"), at(200))
+    e.sweep(at(500))  # #2 closes, so aps gets its own ticket next sweep
+    assert [o.action for o in e.sweep(at(560))] == ["opened"]
+    for fp in ("DeviceDown-lone", "ApDown-aps"):
+        rec = e.store.get(fp)
+        assert (rec.state, rec.pending_since, rec.parent, rec.parent_issue) == ("open", None, None, None), fp

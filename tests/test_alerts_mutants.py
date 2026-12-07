@@ -66,6 +66,29 @@ def test_alert_missing_alertname_or_valid_status_is_rejected(raw):
     assert str(err.value) == f"alert missing alertname or valid status: {raw!r}"
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "not an object",
+        ["status", "firing"],
+        {"status": "firing", "labels": ["alertname", "X"]},
+        {"status": "firing", "labels": "alertname=X"},
+        {"status": "firing", "labels": {"alertname": "X"}, "annotations": ["summary"]},
+    ],
+)
+def test_alert_that_is_not_made_of_objects_is_rejected(raw):
+    with pytest.raises(InvalidPayload) as err:
+        from_alertmanager({"alerts": [raw]})
+    assert str(err.value) == f"alert, its labels and its annotations must be objects: {raw!r}"
+
+
+def test_empty_labels_and_annotations_are_objects_enough():
+    with pytest.raises(InvalidPayload, match="^alert missing alertname"):
+        from_alertmanager({"alerts": [{"status": "firing", "labels": [], "annotations": ""}]})
+    [alert] = from_alertmanager({"alerts": [{"status": "firing", "labels": {"alertname": "X"}, "annotations": None}]})
+    assert alert.annotations == {}
+
+
 def test_both_valid_statuses_are_accepted():
     alerts = from_alertmanager(
         {"alerts": [{"status": s, "labels": {"alertname": "X"}, "fingerprint": s} for s in ("firing", "resolved")]}

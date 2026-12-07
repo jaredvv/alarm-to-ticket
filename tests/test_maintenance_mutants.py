@@ -36,6 +36,13 @@ def rejects(payload, topology=TOPO) -> str:
         (body(nodes="fw"), "nodes must be a list of node names"),
         (body(nodes=[]), "give match labels, nodes, or both; a window can't cover everything"),
         (body(duration_minutes="abc"), "duration_minutes must be a whole number"),
+        (body(duration_minutes=5.9), "duration_minutes must be a whole number"),
+        (body(duration_minutes=5.0), "duration_minutes must be a whole number"),
+        (body(duration_minutes=True), "duration_minutes must be a whole number"),
+        (body(duration_minutes=None), "duration_minutes must be a whole number"),
+        (body(duration_minutes=[5]), "duration_minutes must be a whole number"),
+        (body(starts=1764972000), "bad timestamp: fromisoformat: argument must be str"),
+        (body(ends=["2026-12-06T01:00:00+00:00"]), "bad timestamp: fromisoformat: argument must be str"),
         ({"reason": "r", "nodes": ["fw"]}, "give ends or duration_minutes"),
         (body(starts="2026-12-05T23:00:00"), "timestamps need a timezone, e.g. 2026-12-05T22:00:00+00:00"),
         (body(nodes=["nope", "gone"]), "unknown node(s): nope, gone"),
@@ -78,6 +85,11 @@ def test_duration_of_exactly_seven_days_is_allowed():
 
 def test_duration_one_minute_over_seven_days_is_rejected():
     assert rejects(body(duration_minutes=7 * 24 * 60 + 1)) == "windows are limited to 7 days"
+
+
+def test_duration_may_be_a_string_of_an_integer():
+    s = plan(body(duration_minutes="45"), TOPO, NOW)
+    assert s.ends == ts(NOW + timedelta(minutes=45))
 
 
 def test_one_minute_duration_is_allowed():
@@ -162,6 +174,24 @@ def test_delete_responses_and_missing_id():
 def test_post_without_body_is_treated_as_empty_object():
     resp = handle({"routeKey": "POST /suppressions"}, MemoryStore(), TOPO, NOW)
     assert resp == {"statusCode": 400, "headers": JSON, "body": json.dumps({"error": "reason is required"})}
+
+
+def test_base64_bodies_are_decoded():
+    import base64
+
+    encoded = base64.b64encode(json.dumps(body(dry_run=True)).encode()).decode()
+    event = {"routeKey": "POST /suppressions", "body": encoded, "isBase64Encoded": True}
+    resp = handle(event, MemoryStore(), TOPO, NOW)
+    assert resp["statusCode"] == 200 and json.loads(resp["body"])["covers_nodes"] == 1
+    event["body"] = "e30"  # bad padding
+    assert handle(event, MemoryStore(), TOPO, NOW) == {
+        "statusCode": 400,
+        "headers": JSON,
+        "body": json.dumps({"error": "body is not valid base64-encoded UTF-8"}),
+    }
+    # An empty base64 body is an empty object, like an empty plain one.
+    event["body"] = ""
+    assert json.loads(handle(event, MemoryStore(), TOPO, NOW)["body"]) == {"error": "reason is required"}
 
 
 def test_post_default_operator_is_api():

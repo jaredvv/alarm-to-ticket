@@ -25,7 +25,10 @@ at once. Every write and delete is conditional on the version that was read, so
 the loser gets Conflict and retries against fresh state. When a resolved alert's
 record is deleted, a short-lived tombstone remembers when that alert started, so
 a firing for the same episode that arrives late (a retry, or out of order) is
-recognised and ignored instead of opening a ticket that would never close.
+recognised and ignored instead of opening a ticket that would never close. A
+record follows the latest episode (Alertmanager's startsAt) it has seen, so a
+re-fire moves it forward and a resolve redelivered from an earlier episode is
+ignored rather than closing the current one.
 """
 
 from __future__ import annotations
@@ -80,6 +83,7 @@ class Engine:
     # doesn't rescan the table. None outside a sweep.
     _records: dict[str, Record] | None = field(default=None, init=False, repr=False)
     _windows: list[Suppression] | None = field(default=None, init=False, repr=False)
+    _started: float | None = field(default=None, init=False, repr=False)  # clock() when the sweep began
 
     # ------------------------------------------------------------- alerts
 
@@ -123,6 +127,7 @@ class Engine:
 
         rec.last_seen = ts(now)
         rec.occurrences += 1
+        self._track_episode(rec, alert.starts_at)
         if rec.state == "resolving":
             rec.flaps += 1
             rec.resolved_at = None
@@ -145,20 +150,21 @@ class Engine:
                 # Remember it, in case this episode's firing is still on its way.
                 self.store.put_tombstone(alert.fingerprint, alert.starts_at, now)
             return Outcome("ignored", alert.fingerprint, detail="never seen firing")
+        if self._before(alert.starts_at, rec.starts_at):
+            # A redelivered resolve from an earlier episode: the current one is still firing.
+            return Outcome("stale", rec.fingerprint, rec.issue, "resolve for an earlier episode")
+        self._track_episode(rec, alert.starts_at)
         if rec.state in ("resolving", "closing"):
             return Outcome("deduplicated", rec.fingerprint, rec.issue)
         if rec.state in ("pending", "suppressed"):
-            self._retire(rec, now, alert.starts_at)
+            self._retire(rec, now)
             action = "absorbed" if rec.state == "pending" else "resolved-in-maintenance"
             return Outcome(action, rec.fingerprint)
         if rec.state == "folded":
             parent = self.store.get(rec.parent)  # a folded record always has a parent
-            self._retire(rec, now, alert.starts_at)
+            self._retire(rec, now)
             if parent and parent.issue:
-                try:
-                    self.tickets.comment(parent.issue, f"Recovered: `{rec.alertname}` on `{rec.node}` at {ts(now)}.")
-                except TicketGone:
-                    pass
+                self._recovered(parent.issue, rec, now)
             return Outcome("child-resolved", rec.fingerprint, parent.issue if parent else None)
         # open
         rec.state = "resolving"
@@ -177,7 +183,7 @@ class Engine:
         Each record is handled on its own: a failure on one (a deleted issue, a GitHub
         error) is reported as an "error" outcome and never stops the others.
         """
-        started = self.clock()
+        self._started = self.clock()
         outcomes: list[Outcome] = []
         self._records = {r.fingerprint: r for r in self.store.active()}
         self._windows = self.store.suppressions()
@@ -204,8 +210,7 @@ class Engine:
                 (r, self._activate_ready) for r in sorted(ready, key=self._topo_rank)
             ]
             for i, (rec, step) in enumerate(work):
-                budget = self.settings.sweep_budget
-                if budget is not None and self.clock() - started >= budget.total_seconds():
+                if self._out_of_time():
                     outcomes.append(Outcome("out-of-time", "-", detail=f"{len(work) - i} left for the next sweep"))
                     break
                 try:
@@ -219,7 +224,7 @@ class Engine:
                 if outcome:
                     outcomes.append(outcome)
         finally:
-            self._records = self._windows = None
+            self._records = self._windows = self._started = None
         return outcomes
 
     def _activate_ready(self, rec: Record, now: datetime) -> Outcome | None:
@@ -246,6 +251,13 @@ class Engine:
     def _active(self) -> list[Record]:
         return list(self._records.values()) if self._records is not None else self.store.active()
 
+    def _out_of_time(self) -> bool:
+        """The sweep has used up its budget (never true outside a sweep)."""
+        budget = self.settings.sweep_budget
+        if self._started is None or budget is None:
+            return False
+        return self.clock() - self._started >= budget.total_seconds()
+
     def _remember(self, rec: Record) -> None:
         if self._records is not None:
             self._records[rec.fingerprint] = rec
@@ -269,11 +281,27 @@ class Engine:
         except ValueError:
             return False
 
-    def _retire(self, rec: Record, now: datetime, starts_at: str | None = None) -> None:
+    @staticmethod
+    def _before(earlier: str | None, later: str | None) -> bool:
+        """`earlier` is a strictly earlier start time than `later`. False if either is missing or unparseable."""
+        if not earlier or not later:
+            return False
+        try:
+            return parse_ts(earlier) < parse_ts(later)
+        except ValueError:
+            return False
+
+    def _track_episode(self, rec: Record, starts_at: str | None) -> None:
+        """Move the record on to a later episode (a re-fire, or a resolve whose firing never arrived),
+        so the tombstone it eventually leaves covers that episode and not the first one."""
+        if not rec.starts_at or self._before(rec.starts_at, starts_at):
+            rec.starts_at = starts_at
+
+    def _retire(self, rec: Record, now: datetime) -> None:
         """Delete a finished record (only if nobody changed it since we read it) and leave a tombstone."""
         self.store.delete(rec)
-        if rec.starts_at or starts_at:
-            self.store.put_tombstone(rec.fingerprint, rec.starts_at or starts_at, now)
+        if rec.starts_at:
+            self.store.put_tombstone(rec.fingerprint, rec.starts_at, now)
 
     def _orphaned(self, rec: Record) -> bool:
         """A folded record whose parent's ticket is no longer the one it was folded into."""
@@ -332,14 +360,15 @@ class Engine:
             except TicketGone:
                 pass  # someone deleted the parent's issue: this alert needs its own
             else:
-                rec.state, rec.parent, rec.parent_issue, rec.pending_since = (
-                    "folded",
-                    parent.fingerprint,
-                    parent.issue,
-                    None,
+                # The comment is posted, so a lost write is re-applied rather than retried by the next
+                # sweep, which would post it again.
+                folded = self._save_onto_fresh(
+                    rec, state="folded", parent=parent.fingerprint, parent_issue=parent.issue, pending_since=None
                 )
-                self.store.save(rec)
-                self._remember(rec)
+                if folded is None:  # resolved in that instant: close the loop on the parent's ticket
+                    self._recovered(parent.issue, rec, now)
+                    return Outcome("absorbed", rec.fingerprint, parent.issue, "resolved while it was being folded")
+                self._remember(folded)
                 return Outcome("folded", rec.fingerprint, parent.issue, f"into {parent.node}")
 
         rec.severity = self.router.severity(rec.labels, self._impact_weight(rec.node))
@@ -354,24 +383,44 @@ class Engine:
         self._link_children(rec, number)
         return Outcome("opened", rec.fingerprint, number, f"sev{rec.severity}")
 
-    def _save_opened(self, rec: Record, number: int, now: datetime, attempts: int = 3) -> Record | None:
+    def _save_opened(self, rec: Record, number: int, now: datetime) -> Record | None:
         """Record the new ticket. The ticket already exists, so a lost write must not be dropped:
-        that would leave the alert pending and the next sweep would open a duplicate. Usually the
-        conflict is just a repeat notification bumping the counters, so re-apply onto fresh state."""
+        that would leave the alert pending and the next sweep would open a duplicate."""
+        try:
+            opened = self._save_onto_fresh(
+                rec, state="open", issue=number, parent=None, parent_issue=None, pending_since=None
+            )
+        except Conflict:
+            self.tickets.comment(number, "State update kept conflicting; this ticket may be a duplicate.")
+            raise
+        if opened is None:  # resolved while we were opening: absorbed, so close what we opened
+            self.tickets.comment(number, f"Resolved at {ts(now)} while this ticket was being opened.")
+            self.tickets.close(number)
+        return opened
+
+    def _save_onto_fresh(self, rec: Record, attempts: int = 3, **changes) -> Record | None:
+        """Save `changes` after a GitHub call that already happened. Usually a conflict is just a
+        repeat notification bumping the counters, so re-apply onto fresh state instead of giving up.
+        None if the record was deleted (resolved) meanwhile; Conflict if it kept changing."""
         for _ in range(attempts):
-            rec.state, rec.issue, rec.parent, rec.parent_issue, rec.pending_since = "open", number, None, None, None
+            for name, value in changes.items():
+                setattr(rec, name, value)
             try:
                 self.store.save(rec)
                 return rec
             except Conflict:
                 fresh = self.store.get(rec.fingerprint)
-                if fresh is None:  # resolved while we were opening: absorbed, so close what we opened
-                    self.tickets.comment(number, f"Resolved at {ts(now)} while this ticket was being opened.")
-                    self.tickets.close(number)
+                if fresh is None:
                     return None
                 rec = fresh
-        self.tickets.comment(number, "State update kept conflicting; this ticket may be a duplicate.")
         raise Conflict(rec.fingerprint)
+
+    def _recovered(self, issue: int, rec: Record, now: datetime) -> None:
+        """Tell a parent's ticket that one of the alerts folded into it has recovered."""
+        try:
+            self.tickets.comment(issue, f"Recovered: `{rec.alertname}` on `{rec.node}` at {ts(now)}.")
+        except TicketGone:
+            pass
 
     def _link_children(self, rec: Record, number: int) -> None:
         """Tickets opened earlier for nodes this failure explains get a pointer to it. Best effort."""
@@ -382,6 +431,10 @@ class Engine:
         downstream = impact(self.topology, [rec.node]).collateral
         for other in self._active():
             if other.state == "open" and other.issue and other.node in downstream:
+                if self._out_of_time():
+                    # Linking is best effort; skipping the rest keeps the sweep inside its timeout.
+                    log.warning("sweep out of time: not linking #%s or later tickets to #%s", other.issue, number)
+                    return
                 try:
                     self.tickets.comment(other.issue, f"Likely caused by #{number} (`{rec.node}` is upstream).")
                 except Exception:

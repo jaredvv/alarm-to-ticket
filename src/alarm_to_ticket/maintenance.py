@@ -26,6 +26,16 @@ class BadRequest(ValueError):
     pass
 
 
+def _whole_minutes(value) -> int:
+    """An integer, or a string of one. Not a float (5.9 would silently become 5) or a bool (true is not 1)."""
+    if isinstance(value, bool) or not isinstance(value, int | str):
+        raise BadRequest("duration_minutes must be a whole number")
+    try:
+        return int(value)
+    except ValueError as err:
+        raise BadRequest("duration_minutes must be a whole number") from err
+
+
 def plan(body: dict, topology, now: datetime, created_by: str = "api") -> Suppression:
     """Validate a request and work out exactly what it covers. Raises BadRequest."""
     if not isinstance(body, dict):
@@ -45,13 +55,10 @@ def plan(body: dict, topology, now: datetime, created_by: str = "api") -> Suppre
     try:
         starts = datetime.fromisoformat(body["starts"]) if body.get("starts") else now
         ends = datetime.fromisoformat(body["ends"]) if body.get("ends") else None
-    except ValueError as err:
+    except (TypeError, ValueError) as err:  # TypeError: not a string
         raise BadRequest(f"bad timestamp: {err}") from err
     if ends is None:
-        try:
-            minutes = int(body.get("duration_minutes", 0))
-        except (TypeError, ValueError) as err:
-            raise BadRequest("duration_minutes must be a whole number") from err
+        minutes = _whole_minutes(body.get("duration_minutes", 0))
         if minutes <= 0:
             raise BadRequest("give ends or duration_minutes")
         if minutes > MAX_WINDOW / timedelta(minutes=1):
@@ -108,10 +115,12 @@ def handle(event: dict, store: Store, topology, now: datetime, operator: str = "
         return _response(204 if store.delete_suppression(sid) else 404, {})
 
     if route == "POST /suppressions":
+        from .ingest import request_body
+
         try:
-            body = json.loads(event.get("body") or "{}")
+            body = json.loads(request_body(event) or "{}")
             window = plan(body, topology, now, created_by=operator)
-        except (json.JSONDecodeError, BadRequest) as err:
+        except ValueError as err:  # undecodable body, bad JSON, or BadRequest
             return _response(400, {"error": str(err)})
         preview = {"suppression": window.__dict__, "covers_nodes": len(window.covered)}
         if body.get("dry_run"):  # anything truthy previews: the safe side

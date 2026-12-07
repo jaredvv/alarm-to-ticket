@@ -613,3 +613,68 @@ def test_records_changed_since_the_scan_are_left_alone(make):
     e.store.get = racing_get
     assert e.sweep(at(120)) == []
     assert e.tickets.issues == {}
+
+
+def test_tombstone_follows_the_latest_episode_after_a_refire(make):
+    """A re-fire starts a new episode. When the ticket closes, a late firing of *that* episode
+    must be recognised as stale, not open a second ticket that never closes."""
+    e = make()
+    first, second = "2026-12-05T10:00:00+00:00", "2026-12-05T10:10:00+00:00"
+    e.on_alert(alert(starts_at=first), at(0))
+    e.sweep(at(180))  # #1
+    e.on_alert(alert(status="resolved", starts_at=first), at(480))
+    assert e.on_alert(alert(starts_at=second), at(600)).action == "refired"
+    e.on_alert(alert(status="resolved", starts_at=second), at(720))
+    assert [o.action for o in e.sweep(at(1080))] == ["closed"]
+    assert e.store.tombstone("DeviceDown-lone") == second
+    assert e.on_alert(alert(starts_at=second), at(1200)).action == "stale"  # retried firing of episode 2
+    assert e.sweep(at(1380)) == []
+    assert {n: i["state"] for n, i in e.tickets.issues.items()} == {1: "closed"}
+
+
+def test_resolve_redelivered_from_an_earlier_episode_is_ignored(make):
+    """An old episode's resolve, redelivered while a new episode is firing, must neither absorb
+    the new alert nor leave a tombstone that marks the new episode stale."""
+    e = make()
+    first, second = "2026-12-05T10:00:00+00:00", "2026-12-05T10:30:00+00:00"
+    e.on_alert(alert(starts_at=first), at(0))
+    e.sweep(at(180))  # #1
+    e.on_alert(alert(status="resolved", starts_at=first), at(600))
+    e.sweep(at(960))  # #1 closed
+    e.on_alert(alert(starts_at=second), at(1800))  # new episode
+    assert e.on_alert(alert(status="resolved", starts_at=first), at(1860)).action == "stale"
+    assert e.on_alert(alert(starts_at=second), at(2040)).action == "deduplicated"  # Alertmanager repeat
+    assert [(o.action, o.issue) for o in e.sweep(at(2040))] == [("opened", 2)]
+    assert e.store.get("DeviceDown-lone").state == "open"
+
+
+def test_fold_comment_is_not_repeated_when_its_save_conflicts(make):
+    """The "Also down" comment is posted before the fold is saved. A repeat notification that
+    wins the race must not make the next sweep post it again."""
+    e = make()
+    e.on_alert(alert("fw"), at(0))
+    e.sweep(at(120))  # #1
+    e.on_alert(alert("aps"), at(130))
+    _interleave(e, lambda: twin_of(e).on_alert(alert("aps"), at(249)))
+    assert [o.action for o in e.sweep(at(250))] == ["folded"]
+    rec = e.store.get("DeviceDown-aps")
+    assert (rec.state, rec.parent_issue, rec.occurrences) == ("folded", 1, 2)  # both writes kept
+    assert e.sweep(at(310)) == []
+    assert len(e.tickets.issues[1]["comments"]) == 1
+
+
+def test_linking_stops_when_the_sweep_is_out_of_time(make):
+    """Each link is a GitHub call; a root cause with many earlier tickets must not run the
+    sweeper past its timeout."""
+    e = make()
+    e.settings = Settings(OPEN, CLOSE, sweep_budget=timedelta(seconds=10))
+    e.on_alert(alert("aps"), at(0))
+    e.sweep(at(120))  # #1
+    e.on_alert(alert("lan"), at(0))
+    e.sweep(at(180))  # #2
+    e.on_alert(alert("core"), at(200))
+    ticks = iter([0, 0, 10])  # out of time right after the root's ticket is opened and recorded
+    e.clock = lambda: next(ticks)
+    assert [(o.action, o.issue) for o in e.sweep(at(320))] == [("opened", 3)]
+    assert e.store.get("DeviceDown-core").issue == 3
+    assert e.tickets.issues[1]["comments"] == e.tickets.issues[2]["comments"] == []

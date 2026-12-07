@@ -52,6 +52,8 @@ def from_alertmanager(payload: dict) -> list[Alert]:
 
     alerts = []
     for raw in payload["alerts"]:
+        if not isinstance(raw, dict) or not all(isinstance(raw.get(k) or {}, dict) for k in ("labels", "annotations")):
+            raise InvalidPayload(f"alert, its labels and its annotations must be objects: {raw!r}")
         labels = raw.get("labels") or {}
         status = raw.get("status")
         if "alertname" not in labels or status not in ("firing", "resolved"):

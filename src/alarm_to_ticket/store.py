@@ -10,7 +10,7 @@ Two implementations of one interface:
 
 Keys:
     alert#<fingerprint>       Record
-    tombstone#<fingerprint>   when an alert last resolved (so a late, out-of-order firing is ignored)
+    tombstone#<fingerprint>   when the latest resolved episode started (so a late, out-of-order firing is ignored)
     suppress#<id>             Suppression
     heartbeat#<name>          last_seen, missing
 """
@@ -24,7 +24,9 @@ from typing import Protocol
 
 from botocore.exceptions import ClientError
 
-RECORD_TTL = timedelta(days=30)  # safety net: refreshed on every write, so only abandoned items expire
+# Safety net: counted from last_seen, which every firing notification moves on (Alertmanager re-sends
+# a firing alert every repeat_interval), so only abandoned items expire.
+RECORD_TTL = timedelta(days=30)
 TOMBSTONE_TTL = timedelta(days=1)
 
 
@@ -92,7 +94,7 @@ class Store(Protocol):
     def create(self, record: Record) -> bool: ...
     def save(self, record: Record) -> None: ...
     def delete(self, record: Record) -> None: ...  # only if unchanged since read, else Conflict
-    def put_tombstone(self, fingerprint: str, starts_at: str, now: datetime) -> None: ...
+    def put_tombstone(self, fingerprint: str, starts_at: str, now: datetime) -> None: ...  # never moves back
     def tombstone(self, fingerprint: str) -> str | None: ...
     def active(self) -> list[Record]: ...
     def suppressions(self) -> list[Suppression]: ...
@@ -108,6 +110,15 @@ def parse_ts(value: str) -> datetime:
     """ISO 8601 as Alertmanager sends it. Python 3.11+ reads the 'Z' suffix and
     nanosecond fractions (truncated to microseconds) natively."""
     return datetime.fromisoformat(value.strip())
+
+
+def start_micros(starts_at: str) -> int | None:
+    """A start time as whole microseconds since the epoch, for ordering tombstones; None if unparseable."""
+    try:
+        dt = parse_ts(starts_at)
+    except ValueError:
+        return None
+    return int(dt.timestamp()) * 1_000_000 + dt.microsecond
 
 
 # --------------------------------------------------------------------- memory
@@ -144,7 +155,12 @@ class MemoryStore:
         del self.records[record.fingerprint]
 
     def put_tombstone(self, fingerprint: str, starts_at: str, now: datetime) -> None:
-        self.tombstones[fingerprint] = starts_at
+        new = start_micros(starts_at)
+        if new is None:
+            return  # an unparseable time could never mark a firing stale
+        old = self.tombstones.get(fingerprint)
+        if old is None or start_micros(old) <= new:
+            self.tombstones[fingerprint] = starts_at
 
     def tombstone(self, fingerprint: str) -> str | None:
         return self.tombstones.get(fingerprint)
@@ -232,13 +248,24 @@ class DynamoStore:
             raise
 
     def put_tombstone(self, fingerprint: str, starts_at: str, now: datetime) -> None:
-        self.table.put_item(
-            Item={
-                "pk": f"tombstone#{fingerprint}",
-                "starts_at": starts_at,
-                "expires_at": int((now + TOMBSTONE_TTL).timestamp()),
-            }
-        )
+        micros = start_micros(starts_at)
+        if micros is None:
+            return  # an unparseable time could never mark a firing stale
+        try:
+            self.table.put_item(
+                Item={
+                    "pk": f"tombstone#{fingerprint}",
+                    "starts_at": starts_at,
+                    "starts_us": micros,
+                    "expires_at": int((now + TOMBSTONE_TTL).timestamp()),
+                },
+                # Never move back to an earlier episode (a redelivered or reordered resolve).
+                ConditionExpression="attribute_not_exists(starts_us) or starts_us <= :us",
+                ExpressionAttributeValues={":us": micros},
+            )
+        except ClientError as err:
+            if err.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                raise
 
     def tombstone(self, fingerprint: str) -> str | None:
         item = self.table.get_item(Key={"pk": f"tombstone#{fingerprint}"}, ConsistentRead=True).get("Item")

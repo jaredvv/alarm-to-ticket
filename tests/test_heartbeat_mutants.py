@@ -18,11 +18,7 @@ def expected(status: str, last_seen: str) -> Alert:
         status=status,
         alertname="MonitoringHeartbeatMissing",
         labels=LABELS,
-        annotations={
-            "summary": "No heartbeat from the 'lab' monitoring pipeline",
-            "description": f"Last Watchdog alert received at {last_seen}. "
-            "Alerts from this environment are not reaching us.",
-        },
+        annotations={"summary": "No heartbeat from the 'lab' monitoring pipeline"},
         starts_at=last_seen,
         source="heartbeat-check",
     )

@@ -4,6 +4,18 @@ Alertmanager's always-firing Watchdog alert arrives every few minutes. If it
 stops, the monitoring pipeline itself is broken (Prometheus down, Alertmanager
 down, network path lost), and every other alert has gone silent too. This
 check raises a ticket for that, and resolves it when the heartbeat comes back.
+
+Alertmanager only re-sends an unchanged firing alert every `repeat_interval`,
+which defaults to 4h, so the Watchdog needs its own route that repeats well
+inside MAX_SILENCE_MINUTES (default 10), or this check fires all day:
+
+    route:
+      routes:
+        - matchers: ['alertname = "Watchdog"']
+          receiver: tickets
+          group_wait: 0s
+          group_interval: 1m
+          repeat_interval: 1m
 """
 
 from __future__ import annotations
@@ -34,11 +46,7 @@ def heartbeat_alert(name: str, status: str, last_seen: str) -> Alert:
         status=status,
         alertname=ALERTNAME,
         labels=labels,
-        annotations={
-            "summary": f"No heartbeat from the '{name}' monitoring pipeline",
-            "description": f"Last Watchdog alert received at {last_seen}. "
-            "Alerts from this environment are not reaching us.",
-        },
+        annotations={"summary": f"No heartbeat from the '{name}' monitoring pipeline"},
         starts_at=last_seen,
         source="heartbeat-check",
     )

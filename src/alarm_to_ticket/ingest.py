@@ -1,7 +1,7 @@
 """POST /alerts: receives Alertmanager webhooks and puts each alert on the event bus.
 
-Watchdog (heartbeat) alerts are recorded instead of forwarded; the heartbeat
-checker opens a ticket if they stop arriving.
+Watchdog (heartbeat) alerts are never forwarded; a firing one is recorded as a
+heartbeat, and the heartbeat checker opens a ticket if they stop arriving.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import logging
 from datetime import UTC, datetime
 
 from . import aws
-from .alerts import HEARTBEAT_ALERTNAME, InvalidPayload, from_alertmanager
+from .alerts import HEARTBEAT_ALERTNAME, from_alertmanager
 from .store import DynamoStore
 
 log = logging.getLogger()
@@ -22,6 +22,17 @@ log.setLevel(logging.INFO)
 
 def _response(status: int, body: dict) -> dict:
     return {"statusCode": status, "headers": {"content-type": "application/json"}, "body": json.dumps(body)}
+
+
+def request_body(event: dict) -> str:
+    """An API Gateway request's body as text. Raises ValueError if base64 or UTF-8 decoding fails."""
+    raw = event.get("body") or ""
+    if event.get("isBase64Encoded"):
+        try:
+            raw = base64.b64decode(raw).decode()
+        except ValueError as err:  # binascii.Error and UnicodeDecodeError are both ValueErrors
+            raise ValueError("body is not valid base64-encoded UTF-8") from err
+    return raw
 
 
 def bearer(headers: dict) -> str:
@@ -42,17 +53,15 @@ def handler(event: dict, context=None) -> dict:
     if not authorized(headers):
         return _response(401, {"error": "unauthorized"})
 
-    raw = event.get("body") or ""
-    if event.get("isBase64Encoded"):
-        raw = base64.b64decode(raw).decode()
     try:
-        alerts = from_alertmanager(json.loads(raw))
-    except (json.JSONDecodeError, InvalidPayload) as err:
+        alerts = from_alertmanager(json.loads(request_body(event)))
+    except ValueError as err:  # undecodable body, bad JSON, or InvalidPayload
         return _response(400, {"error": str(err)})
 
     now = datetime.now(UTC)
     store = DynamoStore(aws.table())
-    heartbeats = [a for a in alerts if a.alertname == HEARTBEAT_ALERTNAME]
+    # Only a firing Watchdog proves the pipeline is alive; a resolved one means it stopped.
+    heartbeats = [a for a in alerts if a.alertname == HEARTBEAT_ALERTNAME and a.status == "firing"]
     for hb in heartbeats:
         store.record_heartbeat(hb.labels.get("env", "default"), now)
 
